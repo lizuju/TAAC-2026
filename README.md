@@ -303,6 +303,78 @@ python3 -u "${SCRIPT_DIR}/train.py" \
 - 跳过 vocab size 超过 1,000,000 的 embedding 表，降低显存压力。
 - DataLoader worker 数为 8。
 
+## 推理入口
+
+当前已补充 `infer.py`，用于从训练产出的 checkpoint 目录加载模型并生成预测文件。
+
+推理脚本默认读取 checkpoint 目录中的 sidecar 文件：
+
+- `model.pt`：模型参数。
+- `schema.json`：字段 schema。
+- `train_config.json`：训练时超参，用于重建完全一致的模型结构。
+- `ns_groups.json`：如果训练时使用了分组 tokenizer，则从 checkpoint 目录或配置路径读取；否则使用 singleton groups。
+
+示例：
+
+```bash
+python3 -u infer.py \
+    --ckpt_path /path/to/global_step7248.layer=2.head=4.hidden=64.best_model \
+    --data_dir /data_ams/academic_training_data \
+    --output_path predictions.csv \
+    --batch_size 256 \
+    --num_workers 0
+```
+
+比赛平台如果不允许自定义参数，也可以直接运行：
+
+```bash
+python3 -u infer.py
+```
+
+此时脚本会自动读取常见平台环境变量：
+
+- 官方评测数据目录：`EVAL_DATA_PATH`
+- 官方模型目录：`MODEL_OUTPUT_PATH`
+- 官方结果目录：`EVAL_RESULT_PATH`
+
+同时兼容以下备用变量：
+
+- 数据目录：`TEST_DATA_PATH`、`PREDICT_DATA_PATH`、`INFER_DATA_PATH`、`TRAIN_DATA_PATH`
+- checkpoint：`PREDICT_MODEL_PATH`、`MODEL_PATH`、`CKPT_PATH`、`TRAIN_CKPT_PATH`
+- 输出路径：`PREDICT_OUTPUT_PATH`、`OUTPUT_PATH`、`RESULT_PATH`、`SUBMISSION_PATH`
+- 日志目录：`PREDICT_LOG_PATH`、`EVAL_LOG_PATH`、`INFER_LOG_PATH`、`TRAIN_LOG_PATH`
+
+如果 checkpoint 变量指向的是根目录而不是具体模型目录，`infer.py` 会优先自动选择最新的 `*.best_model/model.pt`。
+
+官方默认输出：
+
+```text
+<EVAL_RESULT_PATH>/predictions.json
+```
+
+JSON 格式：
+
+```json
+{
+  "predictions": {
+    "user_id": 0.123
+  }
+}
+```
+
+如果手工传 `--output_path predictions.csv` 或 `--output_path predictions.parquet`，则输出字段为：
+
+- `user_id`
+- `item_id`
+- `prediction`
+
+注意：
+
+- `--num_workers 0` 能最大程度保持输出顺序和输入文件顺序一致；如果官方只按 `user_id/item_id` 对齐，可以提高 worker 数来加速。
+- `--warmup_batches` 只影响延迟统计，不会跳过任何预测输出。
+- `--amp_dtype bf16` 或 `--amp_dtype fp16` 可用于测速，但可能造成轻微数值差异，正式提交前需要验证 AUC 和延迟。
+- 官方自带 infer 脚本使用 `predictions.json` 格式，因此零参数模式默认使用该格式。
+
 ## 后续优化原则
 
 后续改代码时应同时考虑：
@@ -318,6 +390,6 @@ python3 -u "${SCRIPT_DIR}/train.py" \
 ## 已知注意点
 
 - `model.py` 和 `dataset.py` 中存在部分乱码注释，功能不一定受影响，但后续建议清理，便于维护。
-- 当前仓库未看到明确的 `infer.py` 或官方 submission 入口；比赛有推理延迟约束，后续必须补齐。
+- 当前仓库已补充通用 `infer.py`，但官方最终提交格式和评测入口仍需以比赛平台文档为准。
 - 训练标签当前假设为 `label_type == 2`，若官方任务定义或提交阶段要求不同，需要以官方文档和平台 runtime 为准。
 - `schema.json` 是关键文件。模型构造、字段维度、vocab size、序列域 timestamp fid 都依赖它。
