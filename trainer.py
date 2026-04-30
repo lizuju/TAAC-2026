@@ -352,11 +352,7 @@ class PCVRHyFormerRankingTrainer:
             # Reference: KuaiShou Tech., "MultiEpoch: Reusing Training Data
             # for Click-Through Rate Prediction",
             # https://arxiv.org/pdf/2305.19531
-            if (
-                self.reinit_cardinality_threshold > 0
-                and epoch >= self.reinit_sparse_after_epoch
-                and self.sparse_optimizer is not None
-            ):
+            if epoch >= self.reinit_sparse_after_epoch and self.sparse_optimizer is not None:
                 # Snapshot Adagrad state per parameter via data_ptr, so state
                 # of low-cardinality embeddings can be preserved across rebuild.
                 old_state: Dict[int, Any] = {}
