@@ -10,7 +10,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --num_queries 2 \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
-    --reinit_cardinality_threshold 100000 \
+    --use_global_time_features \
     --num_workers 8 \
     "$@"
 
