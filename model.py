@@ -13,6 +13,7 @@ class ModelInput(NamedTuple):
     item_int_feats: torch.Tensor
     user_dense_feats: torch.Tensor
     item_dense_feats: torch.Tensor
+    timestamp: torch.Tensor
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
     seq_time_buckets: dict  # {domain: tensor [B, L]}
@@ -1225,6 +1226,7 @@ class PCVRHyFormer(nn.Module):
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
+        use_global_time_features: bool = False,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1243,6 +1245,7 @@ class PCVRHyFormer(nn.Module):
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
+        self.use_global_time_features = use_global_time_features
         self.ns_tokenizer_type = ns_tokenizer_type
 
         # ================== NS Tokens Construction ==================
@@ -1417,6 +1420,13 @@ class PCVRHyFormer(nn.Module):
             nn.Linear(num_queries * self.num_sequences * d_model, d_model),
             nn.LayerNorm(d_model),
         )
+
+        if use_global_time_features:
+            self.global_time_proj = nn.Sequential(
+                nn.Linear(4, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+            )
 
         # Dropout
         self.emb_dropout = nn.Dropout(dropout_rate)
@@ -1631,6 +1641,26 @@ class PCVRHyFormer(nn.Module):
 
         return output
 
+    def _add_global_time_features(
+        self,
+        output: torch.Tensor,
+        timestamp: torch.Tensor,
+    ) -> torch.Tensor:
+        if not self.use_global_time_features:
+            return output
+
+        ts = timestamp.to(device=output.device, dtype=torch.float32)
+        day_phase = torch.remainder(ts, 86400.0) / 86400.0
+        week_phase = torch.remainder(ts, 604800.0) / 604800.0
+        two_pi = 2.0 * math.pi
+        time_feats = torch.stack([
+            torch.sin(two_pi * day_phase),
+            torch.cos(two_pi * day_phase),
+            torch.sin(two_pi * week_phase),
+            torch.cos(two_pi * week_phase),
+        ], dim=-1)
+        return output + self.global_time_proj(time_feats)
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1669,6 +1699,7 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=self.training
         )
+        output = self._add_global_time_features(output, inputs.timestamp)
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
@@ -1709,6 +1740,7 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=False
         )
+        output = self._add_global_time_features(output, inputs.timestamp)
 
         logits = self.clsfier(output)
         return logits, output
