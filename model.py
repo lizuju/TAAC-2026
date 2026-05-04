@@ -1227,6 +1227,7 @@ class PCVRHyFormer(nn.Module):
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
         use_global_time_features: bool = False,
+        use_global_day_bucket: bool = False,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1246,6 +1247,7 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.use_global_time_features = use_global_time_features
+        self.use_global_day_bucket = use_global_day_bucket
         self.ns_tokenizer_type = ns_tokenizer_type
 
         # ================== NS Tokens Construction ==================
@@ -1427,6 +1429,8 @@ class PCVRHyFormer(nn.Module):
                 nn.LayerNorm(d_model),
                 nn.SiLU(),
             )
+        if use_global_day_bucket:
+            self.global_day_embedding = nn.Embedding(512, d_model)
 
         # Dropout
         self.emb_dropout = nn.Dropout(dropout_rate)
@@ -1476,6 +1480,8 @@ class PCVRHyFormer(nn.Module):
         if self.num_time_buckets > 0:
             nn.init.xavier_normal_(self.time_embedding.weight.data)
             self.time_embedding.weight.data[0, :] = 0
+        if self.use_global_day_bucket:
+            nn.init.xavier_normal_(self.global_day_embedding.weight.data)
 
     def reinit_high_cardinality_params(
         self, cardinality_threshold: int = 10000
@@ -1646,20 +1652,25 @@ class PCVRHyFormer(nn.Module):
         output: torch.Tensor,
         timestamp: torch.Tensor,
     ) -> torch.Tensor:
-        if not self.use_global_time_features:
+        if not self.use_global_time_features and not self.use_global_day_bucket:
             return output
 
         ts = timestamp.to(device=output.device, dtype=torch.float32)
-        day_phase = torch.remainder(ts, 86400.0) / 86400.0
-        week_phase = torch.remainder(ts, 604800.0) / 604800.0
-        two_pi = 2.0 * math.pi
-        time_feats = torch.stack([
-            torch.sin(two_pi * day_phase),
-            torch.cos(two_pi * day_phase),
-            torch.sin(two_pi * week_phase),
-            torch.cos(two_pi * week_phase),
-        ], dim=-1)
-        return output + self.global_time_proj(time_feats)
+        if self.use_global_time_features:
+            day_phase = torch.remainder(ts, 86400.0) / 86400.0
+            week_phase = torch.remainder(ts, 604800.0) / 604800.0
+            two_pi = 2.0 * math.pi
+            time_feats = torch.stack([
+                torch.sin(two_pi * day_phase),
+                torch.cos(two_pi * day_phase),
+                torch.sin(two_pi * week_phase),
+                torch.cos(two_pi * week_phase),
+            ], dim=-1)
+            output = output + self.global_time_proj(time_feats)
+        if self.use_global_day_bucket:
+            day_ids = torch.div(timestamp.to(output.device), 86400, rounding_mode='floor').long()
+            output = output + self.global_day_embedding(torch.remainder(day_ids, 512))
+        return output
 
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""

@@ -11,6 +11,9 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
     --use_global_time_features \
+    --loss_type focal \
+    --focal_alpha 0.25 \
+    --focal_gamma 1.0 \
     --num_workers 8 \
     "$@"
 

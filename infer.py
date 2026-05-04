@@ -66,6 +66,7 @@ _FALLBACK_MODEL_CFG = {
     'emb_skip_threshold': 0,
     'seq_id_threshold': 10000,
     'use_global_time_features': False,
+    'use_global_day_bucket': False,
     'ns_tokenizer_type': 'rankmixer',
     'user_ns_tokens': 0,
     'item_ns_tokens': 0,
