@@ -1229,6 +1229,11 @@ class PCVRHyFormer(nn.Module):
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
         item_ns_tokens: int = 0,
+        # Experimental structure switches. All default to False so old
+        # checkpoints and baseline runs keep the original architecture.
+        use_target_aware_seq: bool = False,
+        use_seq_domain_gate: bool = False,
+        use_ns_seq_modulation: bool = False,
     ) -> None:
         super().__init__()
 
@@ -1244,6 +1249,9 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.use_target_aware_seq = use_target_aware_seq
+        self.use_seq_domain_gate = use_seq_domain_gate
+        self.use_ns_seq_modulation = use_ns_seq_modulation
 
         # ================== NS Tokens Construction ==================
 
@@ -1418,6 +1426,45 @@ class PCVRHyFormer(nn.Module):
             nn.LayerNorm(d_model),
         )
 
+        # ================== Experimental Structure Branches ==================
+        # Target-aware branch: use the candidate/item NS summary as query and
+        # let it directly read each behavior sequence. This is a DIN-style
+        # complement to the original HyFormer query tokens.
+        if self.use_target_aware_seq:
+            self.target_seq_attns = nn.ModuleList([
+                CrossAttention(
+                    d_model=d_model,
+                    num_heads=num_heads,
+                    dropout=dropout_rate,
+                    ln_mode='pre',
+                )
+                for _ in range(self.num_sequences)
+            ])
+            self.target_seq_proj = nn.Sequential(
+                nn.Linear(self.num_sequences * d_model, d_model),
+                nn.LayerNorm(d_model),
+            )
+
+        # Domain gate: learn per-sample weights for seq_a/seq_b/seq_c/seq_d
+        # before flattening query tokens. The gate is initialized as a normal
+        # small MLP and scaled by num_sequences in forward to preserve the
+        # magnitude of the original all-domains concat path.
+        if self.use_seq_domain_gate:
+            self.seq_domain_gate = nn.Sequential(
+                nn.Linear(d_model + self.num_sequences, d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, self.num_sequences),
+            )
+
+        # NS-conditioned sequence modulation: a lightweight InterFormer-style
+        # path where non-sequence context gently adjusts each sequence domain
+        # before query generation. The 0.1 scale is applied in forward.
+        if self.use_ns_seq_modulation:
+            self.ns_seq_modulators = nn.ModuleList([
+                nn.Linear(d_model, 2 * d_model)
+                for _ in range(self.num_sequences)
+            ])
+
         # Dropout
         self.emb_dropout = nn.Dropout(dropout_rate)
 
@@ -1581,6 +1628,43 @@ class PCVRHyFormer(nn.Module):
         idx = torch.arange(max_len, device=device).unsqueeze(0)  # (1, max_len)
         return idx >= seq_len.unsqueeze(1)  # (B, max_len)
 
+    def _apply_ns_seq_modulation(
+        self,
+        seq_tokens_list: list,
+        ns_tokens: torch.Tensor,
+    ) -> list:
+        """Lightly modulates each sequence domain with NS context."""
+        if not self.use_ns_seq_modulation:
+            return seq_tokens_list
+
+        ns_summary = ns_tokens.mean(dim=1)  # (B, D)
+        modulated = []
+        for i, seq_tokens in enumerate(seq_tokens_list):
+            scale_shift = self.ns_seq_modulators[i](ns_summary)  # (B, 2D)
+            scale, shift = scale_shift.chunk(2, dim=-1)
+            scale = 0.1 * torch.tanh(scale).unsqueeze(1)
+            shift = 0.1 * torch.tanh(shift).unsqueeze(1)
+            modulated.append(seq_tokens * (1.0 + scale) + shift)
+        return modulated
+
+    def _target_aware_sequence_summary(
+        self,
+        item_ns: torch.Tensor,
+        seq_tokens_list: list,
+        seq_masks_list: list,
+    ) -> torch.Tensor:
+        """Uses item NS context to read every behavior sequence."""
+        target_query = item_ns.mean(dim=1, keepdim=True)  # (B, 1, D)
+        summaries = []
+        for i, seq_tokens in enumerate(seq_tokens_list):
+            summary_i = self.target_seq_attns[i](
+                target_query,
+                seq_tokens,
+                seq_masks_list[i],
+            ).squeeze(1)  # (B, D)
+            summaries.append(summary_i)
+        return F.silu(self.target_seq_proj(torch.cat(summaries, dim=-1)))
+
     def _run_multi_seq_blocks(
         self,
         q_tokens_list: list,
@@ -1625,6 +1709,20 @@ class PCVRHyFormer(nn.Module):
 
         # Output: concatenate all sequences' Q tokens then project via MLP
         B = curr_qs[0].shape[0]
+        if self.use_seq_domain_gate:
+            ns_summary = curr_ns.mean(dim=1)  # (B, D)
+            valid_ratios = torch.stack(
+                [(~mask).float().mean(dim=1) for mask in curr_masks],
+                dim=1,
+            )  # (B, S)
+            gate_logits = self.seq_domain_gate(torch.cat([ns_summary, valid_ratios], dim=-1))
+            # Scale by S so uniform gates preserve the original query magnitude.
+            gate = torch.softmax(gate_logits, dim=-1) * self.num_sequences
+            curr_qs = [
+                q * gate[:, i].view(B, 1, 1)
+                for i, q in enumerate(curr_qs)
+            ]
+
         all_q = torch.cat(curr_qs, dim=1)  # (B, Nq*S, D)
         output = all_q.view(B, -1)  # (B, Nq*S*D)
         output = self.output_proj(output)  # (B, D)
@@ -1661,6 +1759,8 @@ class PCVRHyFormer(nn.Module):
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
 
+        seq_tokens_list = self._apply_ns_seq_modulation(seq_tokens_list, ns_tokens)
+
         # 3. Generate independent Q tokens per sequence via MultiSeqQueryGenerator
         q_tokens_list = self.query_generator(ns_tokens, seq_tokens_list, seq_masks_list)
 
@@ -1669,6 +1769,10 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=self.training
         )
+
+        if self.use_target_aware_seq:
+            output = output + self._target_aware_sequence_summary(
+                item_ns, seq_tokens_list, seq_masks_list)
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
@@ -1703,12 +1807,18 @@ class PCVRHyFormer(nn.Module):
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
 
+        seq_tokens_list = self._apply_ns_seq_modulation(seq_tokens_list, ns_tokens)
+
         q_tokens_list = self.query_generator(ns_tokens, seq_tokens_list, seq_masks_list)
 
         output = self._run_multi_seq_blocks(
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=False
         )
+
+        if self.use_target_aware_seq:
+            output = output + self._target_aware_sequence_summary(
+                item_ns, seq_tokens_list, seq_masks_list)
 
         logits = self.clsfier(output)
         return logits, output

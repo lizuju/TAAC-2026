@@ -10,6 +10,24 @@ with the CLI defaults in ``train.py``).
 
 Only the Parquet data format is supported.
 
+Inference Version Notes:
+    baseline:
+        ``train_config.json`` has all three experimental structure switches
+        set to False or absent.
+    target-aware:
+        ``use_target_aware_seq=True``. The candidate/item NS summary queries
+        each behavior sequence and contributes an additional history vector.
+    domain-gate:
+        ``use_seq_domain_gate=True``. The model learns per-sample weights for
+        sequence domains before the final output projection.
+    ns-modulation:
+        ``use_ns_seq_modulation=True``. Non-sequence context lightly modulates
+        sequence tokens before query generation.
+
+    ``infer.py`` does not manually choose a version. It only reads
+    ``checkpoint/train_config.json``. Therefore whatever switch was enabled
+    by ``run.sh`` during training is the structure rebuilt during inference.
+
 Environment variables:
     MODEL_OUTPUT_PATH  Checkpoint directory (points at the ``global_step``
                        sub-directory containing ``model.pt`` / ``train_config.json``).
@@ -68,6 +86,9 @@ _FALLBACK_MODEL_CFG = {
     'ns_tokenizer_type': 'rankmixer',
     'user_ns_tokens': 0,
     'item_ns_tokens': 0,
+    'use_target_aware_seq': False,
+    'use_seq_domain_gate': False,
+    'use_ns_seq_modulation': False,
 }
 
 _FALLBACK_SEQ_MAX_LENS = 'seq_a:256,seq_b:256,seq_c:512,seq_d:512'

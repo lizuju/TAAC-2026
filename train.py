@@ -133,6 +133,16 @@ def parse_args() -> argparse.Namespace:
                         help='Enable RoPE positional encoding in sequence attention')
     parser.add_argument('--rope_base', type=float, default=10000.0,
                         help='RoPE base frequency (default 10000)')
+    parser.add_argument('--use_target_aware_seq', action='store_true', default=False,
+                        help='Enable target-aware sequence attention: item NS token '
+                             'queries each behavior sequence and adds the summary '
+                             'to the final HyFormer representation.')
+    parser.add_argument('--use_seq_domain_gate', action='store_true', default=False,
+                        help='Enable sequence-domain gating over seq_a/seq_b/seq_c/seq_d '
+                             'query outputs before the final projection.')
+    parser.add_argument('--use_ns_seq_modulation', action='store_true', default=False,
+                        help='Enable lightweight NS-conditioned FiLM modulation on '
+                             'sequence tokens before query generation.')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -301,6 +311,9 @@ def main() -> None:
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
+        "use_target_aware_seq": args.use_target_aware_seq,
+        "use_seq_domain_gate": args.use_seq_domain_gate,
+        "use_ns_seq_modulation": args.use_ns_seq_modulation,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)

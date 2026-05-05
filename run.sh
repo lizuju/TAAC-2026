@@ -5,12 +5,15 @@ export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
 # ---- Active config: RankMixer NS tokenizer (no ns_groups.json required) ----
 python3 -u "${SCRIPT_DIR}/train.py" \
     --ns_tokenizer_type rankmixer \
-    --user_ns_tokens 5 \
-    --item_ns_tokens 2 \
+    --user_ns_tokens 4 \
+    --item_ns_tokens 3 \
     --num_queries 2 \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
     --num_workers 8 \
+    --num_hyformer_blocks 2 \
+    --lr 0.0002 \
+    --use_target_aware_seq \
     "$@"
 
 # ---- Alternative config: GroupNSTokenizer driven by ns_groups.json ----
