@@ -13,7 +13,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --num_workers 8 \
     --num_hyformer_blocks 2 \
     --lr 0.0002 \
-    --use_target_aware_seq \
+    --use_taac_v7 \
     "$@"
 
 # ---- Alternative config: GroupNSTokenizer driven by ns_groups.json ----

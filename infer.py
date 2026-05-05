@@ -23,6 +23,10 @@ Inference Version Notes:
     ns-modulation:
         ``use_ns_seq_modulation=True``. Non-sequence context lightly modulates
         sequence tokens before query generation.
+    taac-v7:
+        ``use_taac_v7=True``. Inference rebuilds the SPHINX+ path with
+        dense-group tokens, semantic sequence embeddings, homogeneous hybrid
+        blocks, DomainGate, and the optional LowRankCrossNet head.
 
     ``infer.py`` does not manually choose a version. It only reads
     ``checkpoint/train_config.json``. Therefore whatever switch was enabled
@@ -89,6 +93,11 @@ _FALLBACK_MODEL_CFG = {
     'use_target_aware_seq': False,
     'use_seq_domain_gate': False,
     'use_ns_seq_modulation': False,
+    'use_taac_v7': False,
+    'no_dense_groups': False,
+    'no_semantic_seq': False,
+    'no_domain_gate': False,
+    'no_lowrank_cross_head': False,
 }
 
 _FALLBACK_SEQ_MAX_LENS = 'seq_a:256,seq_b:256,seq_c:512,seq_d:512'
@@ -248,6 +257,8 @@ def build_model(
         user_dense_dim=dataset.user_dense_schema.total_dim,
         item_dense_dim=dataset.item_dense_schema.total_dim,
         seq_vocab_sizes=dataset.seq_domain_vocab_sizes,
+        seq_feature_ids=dataset.sideinfo_fids,
+        user_dense_feature_specs=dataset.user_dense_schema.entries,
         user_ns_groups=user_ns_groups,
         item_ns_groups=item_ns_groups,
         **model_cfg,

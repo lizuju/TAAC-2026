@@ -75,7 +75,7 @@ def parse_args() -> argparse.Namespace:
                         help='Shuffle buffer size, in units of batches. '
                              'Lower values reduce memory usage.')
     parser.add_argument('--train_ratio', type=float, default=1.0,
-                        help='Fraction of training Row Groups to use (takes the first N%)')
+                        help='Fraction of training Row Groups to use (takes the first N%%)')
     parser.add_argument('--valid_ratio', type=float, default=0.1,
                         help='Fraction of all Row Groups used for validation (takes the tail)')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
@@ -143,6 +143,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--use_ns_seq_modulation', action='store_true', default=False,
                         help='Enable lightweight NS-conditioned FiLM modulation on '
                              'sequence tokens before query generation.')
+    parser.add_argument('--use_taac_v7', action='store_true', default=False,
+                        help='Enable the TAAC v7 / SPHINX+ backbone: dense-group '
+                             'tokens, semantic sequence embedding, homogeneous '
+                             'hybrid blocks, DomainGate, and LowRankCrossNet head.')
+    parser.add_argument('--no_dense_groups', action='store_true', default=False,
+                        help='TAAC v7 ablation: use the original single Linear '
+                             'projection for user_dense instead of 3 dense-group tokens.')
+    parser.add_argument('--no_semantic_seq', action='store_true', default=False,
+                        help='TAAC v7 ablation: use the original concat+project '
+                             'sequence embedding instead of role-aware semantic embedding.')
+    parser.add_argument('--no_domain_gate', action='store_true', default=False,
+                        help='TAAC v7 ablation: disable the post-block DomainGate residual.')
+    parser.add_argument('--no_lowrank_cross_head', action='store_true', default=False,
+                        help='TAAC v7 ablation: use the original MLP classifier '
+                             'instead of LowRankCrossNet + AdvancedPredictionHead.')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -289,6 +304,8 @@ def main() -> None:
         "user_dense_dim": pcvr_dataset.user_dense_schema.total_dim,
         "item_dense_dim": pcvr_dataset.item_dense_schema.total_dim,
         "seq_vocab_sizes": pcvr_dataset.seq_domain_vocab_sizes,
+        "seq_feature_ids": pcvr_dataset.sideinfo_fids,
+        "user_dense_feature_specs": pcvr_dataset.user_dense_schema.entries,
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
         "d_model": args.d_model,
@@ -314,6 +331,11 @@ def main() -> None:
         "use_target_aware_seq": args.use_target_aware_seq,
         "use_seq_domain_gate": args.use_seq_domain_gate,
         "use_ns_seq_modulation": args.use_ns_seq_modulation,
+        "use_taac_v7": args.use_taac_v7,
+        "no_dense_groups": args.no_dense_groups,
+        "no_semantic_seq": args.no_semantic_seq,
+        "no_domain_gate": args.no_domain_gate,
+        "no_lowrank_cross_head": args.no_lowrank_cross_head,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)

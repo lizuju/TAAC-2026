@@ -5,7 +5,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import List, NamedTuple, Tuple, Optional, Union
+from typing import Dict, List, NamedTuple, Tuple, Optional, Union
 
 
 class ModelInput(NamedTuple):
@@ -410,6 +410,489 @@ class RankMixerBlock(nn.Module):
         Q_boost = Q + Q_e
         Q_boost = self.post_norm(Q_boost)
         return Q_boost
+
+
+class QuantileTrendEncoder(nn.Module):
+    """Encodes three rank-vector dense features into one NS token."""
+
+    def __init__(self, d_model: int) -> None:
+        super().__init__()
+        mid_dim = max(16, d_model // 2)
+        self.conv1 = nn.Conv1d(3, mid_dim, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv1d(mid_dim, d_model, kernel_size=3, padding=1)
+        self.pool = nn.AdaptiveAvgPool1d(1)
+        self.norm = nn.LayerNorm(d_model)
+
+        # Start as a near no-op residual source; the model can learn trend usage
+        # only when the quantile features help validation.
+        nn.init.zeros_(self.conv2.weight)
+        nn.init.zeros_(self.conv2.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Args: x of shape (B, 3, 10). Returns: (B, D)."""
+        x = F.silu(self.conv1(x))
+        x = self.conv2(x)
+        x = self.pool(x).squeeze(-1)
+        return self.norm(x)
+
+
+class DenseGroupProjector(nn.Module):
+    """Splits user_dense into typed groups and emits three NS tokens.
+
+    The fid groups follow the TAAC v7 diagram:
+    - emb/stat-like group: fids 61 and 87
+    - raw statistic group: fids 62..66
+    - quantile trend group: fids 89..91, each expected to have length 10
+
+    Missing fids are tolerated and simply contribute a zero token.
+    """
+
+    EMB_FIDS = (61, 87)
+    STAT_FIDS = (62, 63, 64, 65, 66)
+    QUANTILE_FIDS = (89, 90, 91)
+
+    def __init__(
+        self,
+        feature_specs: List[Tuple[int, int, int]],
+        d_model: int,
+    ) -> None:
+        super().__init__()
+        self.feature_specs = feature_specs
+        self.fid_to_entry = {fid: (offset, length) for fid, offset, length in feature_specs}
+        self.d_model = d_model
+
+        emb_dim = sum(self.fid_to_entry[fid][1] for fid in self.EMB_FIDS
+                      if fid in self.fid_to_entry)
+        stat_dim = sum(self.fid_to_entry[fid][1] for fid in self.STAT_FIDS
+                       if fid in self.fid_to_entry)
+
+        self.emb_proj = (
+            nn.Sequential(nn.Linear(emb_dim, d_model), nn.LayerNorm(d_model))
+            if emb_dim > 0 else None
+        )
+        self.stat_proj = (
+            nn.Sequential(nn.Linear(stat_dim, d_model), nn.LayerNorm(d_model))
+            if stat_dim > 0 else None
+        )
+        self.quantile_encoder = QuantileTrendEncoder(d_model)
+
+    def _collect_group(
+        self,
+        dense_feats: torch.Tensor,
+        fids: Tuple[int, ...],
+    ) -> Optional[torch.Tensor]:
+        parts = []
+        for fid in fids:
+            if fid not in self.fid_to_entry:
+                continue
+            offset, length = self.fid_to_entry[fid]
+            parts.append(dense_feats[:, offset:offset + length])
+        if not parts:
+            return None
+        return torch.cat(parts, dim=-1)
+
+    def _collect_quantiles(self, dense_feats: torch.Tensor) -> torch.Tensor:
+        rows = []
+        B = dense_feats.shape[0]
+        for fid in self.QUANTILE_FIDS:
+            if fid not in self.fid_to_entry:
+                row = dense_feats.new_zeros(B, 10)
+            else:
+                offset, length = self.fid_to_entry[fid]
+                raw = dense_feats[:, offset:offset + length]
+                if length >= 10:
+                    row = raw[:, :10]
+                else:
+                    row = F.pad(raw, (0, 10 - length))
+            rows.append(row)
+        return torch.stack(rows, dim=1)  # (B, 3, 10)
+
+    def forward(self, dense_feats: torch.Tensor) -> torch.Tensor:
+        B = dense_feats.shape[0]
+        zero = dense_feats.new_zeros(B, self.d_model)
+
+        emb_group = self._collect_group(dense_feats, self.EMB_FIDS)
+        if emb_group is None or self.emb_proj is None:
+            emb_tok = zero
+        else:
+            emb_tok = F.silu(self.emb_proj(F.normalize(emb_group, p=2, dim=-1)))
+
+        stat_group = self._collect_group(dense_feats, self.STAT_FIDS)
+        if stat_group is None or self.stat_proj is None:
+            stat_tok = zero
+        else:
+            stat_tok = F.silu(self.stat_proj(torch.log1p(torch.clamp(stat_group, min=0.0))))
+
+        quantile_tok = F.silu(self.quantile_encoder(self._collect_quantiles(dense_feats)))
+        return torch.stack([emb_tok, stat_tok, quantile_tok], dim=1)
+
+
+class SemanticSeqEmbedder(nn.Module):
+    """Role-aware sequence embedder for TAAC v7.
+
+    Each domain token is the sum of item/action/stat roles plus time and domain
+    embeddings, preserving the original output shape (B, L, D).
+    """
+
+    ROLE_MAP: Dict[str, Dict[str, Union[int, List[int], None]]] = {
+        'seq_a': {'item': 38, 'action': 40, 'stat': [42, 43, 44, 45]},
+        'seq_b': {'item': 69, 'action': 68, 'stat': list(range(70, 80))},
+        'seq_c': {'item': 29, 'action': 28, 'stat': list(range(30, 38))},
+        'seq_d': {'item': None, 'action': 17, 'stat': list(range(18, 26))},
+    }
+
+    def __init__(
+        self,
+        seq_vocab_sizes: Dict[str, List[int]],
+        seq_feature_ids: Dict[str, List[int]],
+        d_model: int,
+        emb_dim: int,
+        emb_skip_threshold: int = 0,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.seq_domains = sorted(seq_vocab_sizes.keys())
+        self.seq_feature_ids = seq_feature_ids
+        self.d_model = d_model
+        self.emb_dim = emb_dim
+        self.dropout = nn.Dropout(dropout)
+        self.domain_to_idx = {domain: i for i, domain in enumerate(self.seq_domains)}
+        self.domain_embedding = nn.Embedding(len(self.seq_domains), d_model)
+        self.out_norm = nn.LayerNorm(d_model)
+
+        self.item_embs = nn.ModuleDict()
+        self.item_projs = nn.ModuleDict()
+        self.action_embs = nn.ModuleDict()
+        self.action_projs = nn.ModuleDict()
+        self.stat_projs = nn.ModuleDict()
+        self.role_indices: Dict[str, Dict[str, Union[int, List[int], None]]] = {}
+        self.role_vocab_sizes: Dict[str, Dict[str, Optional[int]]] = {}
+        self.skipped_roles: Dict[str, int] = {}
+
+        for domain in self.seq_domains:
+            fids = seq_feature_ids.get(domain, [])
+            vocab_sizes = seq_vocab_sizes[domain]
+            fid_to_idx = {fid: i for i, fid in enumerate(fids)}
+            role_cfg = self.ROLE_MAP.get(domain, {})
+            self.role_indices[domain] = {'item': None, 'action': None, 'stat': []}
+            self.role_vocab_sizes[domain] = {'item': None, 'action': None}
+            skipped = 0
+
+            for role in ('item', 'action'):
+                fid = role_cfg.get(role)
+                if fid is None or fid not in fid_to_idx:
+                    continue
+                idx = fid_to_idx[int(fid)]
+                vs = int(vocab_sizes[idx])
+                self.role_indices[domain][role] = idx
+                self.role_vocab_sizes[domain][role] = vs
+                if vs <= 0 or (emb_skip_threshold > 0 and vs > emb_skip_threshold):
+                    skipped += 1
+                    continue
+                emb = nn.Embedding(vs + 1, emb_dim, padding_idx=0)
+                proj = nn.Sequential(nn.Linear(emb_dim, d_model), nn.LayerNorm(d_model))
+                if role == 'item':
+                    self.item_embs[domain] = emb
+                    self.item_projs[domain] = proj
+                else:
+                    self.action_embs[domain] = emb
+                    self.action_projs[domain] = proj
+
+            stat_indices = [
+                fid_to_idx[fid]
+                for fid in role_cfg.get('stat', [])
+                if fid in fid_to_idx
+            ]
+            self.role_indices[domain]['stat'] = stat_indices
+            if stat_indices:
+                self.stat_projs[domain] = nn.Sequential(
+                    nn.Linear(len(stat_indices), d_model),
+                    nn.LayerNorm(d_model),
+                )
+            self.skipped_roles[domain] = skipped
+
+    def init_embedding_weights(self) -> None:
+        for emb in list(self.item_embs.values()) + list(self.action_embs.values()):
+            nn.init.xavier_normal_(emb.weight.data)
+            emb.weight.data[0, :] = 0
+        nn.init.xavier_normal_(self.domain_embedding.weight.data)
+
+    def iter_role_embeddings(self):
+        for domain, emb in self.item_embs.items():
+            vs = self.role_vocab_sizes[domain]['item']
+            if vs is not None:
+                yield int(vs), emb
+        for domain, emb in self.action_embs.items():
+            vs = self.role_vocab_sizes[domain]['action']
+            if vs is not None:
+                yield int(vs), emb
+
+    def forward(
+        self,
+        domain: str,
+        seq: torch.Tensor,
+        time_bucket_ids: torch.Tensor,
+        time_embedding: Optional[nn.Embedding] = None,
+    ) -> torch.Tensor:
+        B, _, L = seq.shape
+        token = seq.new_zeros(B, L, self.d_model, dtype=torch.float)
+        indices = self.role_indices[domain]
+
+        item_idx = indices['item']
+        if isinstance(item_idx, int) and domain in self.item_embs:
+            item_e = self.item_embs[domain](seq[:, item_idx, :])
+            token = token + self.item_projs[domain](self.dropout(item_e))
+
+        action_idx = indices['action']
+        if isinstance(action_idx, int) and domain in self.action_embs:
+            action_e = self.action_embs[domain](seq[:, action_idx, :])
+            token = token + self.action_projs[domain](self.dropout(action_e))
+
+        stat_indices = indices['stat']
+        if isinstance(stat_indices, list) and stat_indices and domain in self.stat_projs:
+            stat_raw = seq[:, stat_indices, :].transpose(1, 2).float()  # (B, L, num_stat)
+            stat_raw = torch.log1p(torch.clamp(stat_raw, min=0.0))
+            token = token + F.silu(self.stat_projs[domain](stat_raw))
+
+        if time_embedding is not None:
+            token = token + time_embedding(time_bucket_ids)
+
+        domain_idx = torch.tensor(self.domain_to_idx[domain], device=seq.device)
+        token = token + self.domain_embedding(domain_idx).view(1, 1, -1)
+        return self.out_norm(token)
+
+
+class TokenSE(nn.Module):
+    """Squeeze-excitation over token positions."""
+
+    def __init__(self, num_tokens: int, reduce: int = 4) -> None:
+        super().__init__()
+        hidden = max(1, num_tokens // reduce)
+        self.fc1 = nn.Linear(num_tokens, hidden)
+        self.fc2 = nn.Linear(hidden, num_tokens)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        padding_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        score = x.mean(dim=-1)  # (B, T)
+        if padding_mask is not None:
+            score = score.masked_fill(padding_mask, 0.0)
+        gate = torch.sigmoid(self.fc2(F.silu(self.fc1(score)))).unsqueeze(-1)
+        if padding_mask is not None:
+            gate = gate.masked_fill(padding_mask.unsqueeze(-1), 0.0)
+        return x * gate
+
+
+class DomainGate(nn.Module):
+    """NS-conditioned softmax over domain summaries."""
+
+    def __init__(self, d_model: int, num_domains: int) -> None:
+        super().__init__()
+        self.gate = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.Linear(d_model, num_domains),
+        )
+        self.out_norm = nn.LayerNorm(d_model)
+        nn.init.zeros_(self.gate[-1].weight)
+        nn.init.zeros_(self.gate[-1].bias)
+
+    def forward(
+        self,
+        ns_tokens: torch.Tensor,
+        seq_tokens_list: List[torch.Tensor],
+        seq_masks_list: List[torch.Tensor],
+    ) -> torch.Tensor:
+        summaries = []
+        for seq_tokens, mask in zip(seq_tokens_list, seq_masks_list):
+            valid = (~mask).unsqueeze(-1).float()
+            count = valid.sum(dim=1).clamp(min=1.0)
+            summaries.append((seq_tokens * valid).sum(dim=1) / count)
+        domain_summary = torch.stack(summaries, dim=1)  # (B, S, D)
+        ns_mean = ns_tokens.mean(dim=1)
+        weights = torch.softmax(self.gate(ns_mean), dim=-1).unsqueeze(-1)
+        fused = (domain_summary * weights).sum(dim=1)
+        return self.out_norm(ns_tokens + fused.unsqueeze(1))
+
+
+class LowRankCrossNet(nn.Module):
+    """Low-rank DCN-style explicit cross feature interaction."""
+
+    def __init__(self, d_model: int, num_layers: int = 2, rank: Optional[int] = None) -> None:
+        super().__init__()
+        rank = rank or max(1, d_model // 2)
+        self.u_layers = nn.ModuleList([
+            nn.Linear(d_model, rank, bias=False)
+            for _ in range(num_layers)
+        ])
+        self.v_layers = nn.ModuleList([
+            nn.Linear(rank, d_model, bias=False)
+            for _ in range(num_layers)
+        ])
+        self.biases = nn.ParameterList([
+            nn.Parameter(torch.zeros(d_model))
+            for _ in range(num_layers)
+        ])
+        self.norm = nn.LayerNorm(d_model)
+
+    def forward(self, x0: torch.Tensor) -> torch.Tensor:
+        x = x0
+        for u, v, b in zip(self.u_layers, self.v_layers, self.biases):
+            cross = v(u(x))
+            x = x + x0 * cross + b
+        return self.norm(x)
+
+
+class AdvancedPredictionHead(nn.Module):
+    """Slightly stronger v7 prediction head after LowRankCrossNet."""
+
+    def __init__(self, d_model: int, action_num: int, dropout: float) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(d_model, d_model * 2),
+            nn.LayerNorm(d_model * 2),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * 2, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model, action_num),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class HomogeneousHybridBlock(nn.Module):
+    """TAAC v7 homogeneous block: seq evolve, NS reads seq, then token mixing."""
+
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        num_ns: int,
+        num_sequences: int,
+        seq_encoder_type: str,
+        hidden_mult: int,
+        dropout: float,
+        top_k: int,
+        causal: bool,
+        mixed_recent_k: int = 32,
+    ) -> None:
+        super().__init__()
+        self.num_ns = num_ns
+        self.num_sequences = num_sequences
+        self.mixed_recent_k = mixed_recent_k
+
+        self.seq_encoders = nn.ModuleList([
+            create_sequence_encoder(
+                encoder_type=seq_encoder_type,
+                d_model=d_model,
+                num_heads=num_heads,
+                hidden_mult=hidden_mult,
+                dropout=dropout,
+                top_k=top_k,
+                causal=causal,
+            )
+            for _ in range(num_sequences)
+        ])
+        self.ns_cross = CrossAttention(d_model, num_heads, dropout, ln_mode='pre')
+        self.mixed_norm = nn.LayerNorm(d_model)
+        self.mixed_self_attn = RoPEMultiheadAttention(
+            d_model=d_model,
+            num_heads=num_heads,
+            dropout=dropout,
+            rope_on_q=False,
+        )
+        self.mixed_post_norm = nn.LayerNorm(d_model)
+        hidden_dim = d_model * hidden_mult
+        self.ffn_norm = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, d_model),
+            nn.Dropout(dropout),
+        )
+        self.token_se = TokenSE(num_ns + num_sequences * mixed_recent_k)
+
+    def _gather_recent(
+        self,
+        seq_tokens: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        B, L, D = seq_tokens.shape
+        k = self.mixed_recent_k
+        device = seq_tokens.device
+        valid_len = (~mask).sum(dim=1)
+        actual_k = torch.clamp(valid_len, max=k)
+        start = valid_len - actual_k
+        offsets = torch.arange(k, device=device).unsqueeze(0).expand(B, -1)
+        idx = torch.clamp(start.unsqueeze(1) + offsets, min=0, max=max(L - 1, 0))
+        gathered = torch.gather(seq_tokens, 1, idx.unsqueeze(-1).expand(-1, -1, D))
+        pad_count = k - actual_k
+        new_mask = torch.arange(k, device=device).unsqueeze(0) < pad_count.unsqueeze(1)
+        gathered = gathered * (~new_mask).unsqueeze(-1).float()
+        return gathered, new_mask
+
+    def forward(
+        self,
+        ns_tokens: torch.Tensor,
+        seq_tokens_list: List[torch.Tensor],
+        seq_masks_list: List[torch.Tensor],
+        rope_cos_list: Optional[List[torch.Tensor]] = None,
+        rope_sin_list: Optional[List[torch.Tensor]] = None,
+    ) -> Tuple[torch.Tensor, List[torch.Tensor], List[torch.Tensor]]:
+        next_seqs = []
+        next_masks = []
+        for i, seq_tokens in enumerate(seq_tokens_list):
+            rc = rope_cos_list[i] if rope_cos_list is not None else None
+            rs = rope_sin_list[i] if rope_sin_list is not None else None
+            seq_i, mask_i = self.seq_encoders[i](
+                seq_tokens,
+                seq_masks_list[i],
+                rope_cos=rc,
+                rope_sin=rs,
+            )
+            next_seqs.append(seq_i)
+            next_masks.append(mask_i)
+
+        all_seq = torch.cat(next_seqs, dim=1)
+        all_mask = torch.cat(next_masks, dim=1)
+        ns_tokens = self.ns_cross(ns_tokens, all_seq, all_mask)
+
+        recent_tokens = []
+        recent_masks = []
+        for seq_i, mask_i in zip(next_seqs, next_masks):
+            tok, m = self._gather_recent(seq_i, mask_i)
+            recent_tokens.append(tok)
+            recent_masks.append(m)
+        mixed = torch.cat([ns_tokens] + recent_tokens, dim=1)
+        ns_mask = torch.zeros(
+            ns_tokens.shape[0],
+            self.num_ns,
+            dtype=torch.bool,
+            device=ns_tokens.device,
+        )
+        mixed_mask = torch.cat([ns_mask] + recent_masks, dim=1)
+
+        residual = mixed
+        x = self.mixed_norm(mixed)
+        attn_out, _ = self.mixed_self_attn(
+            query=x,
+            key=x,
+            value=x,
+            key_padding_mask=mixed_mask,
+        )
+        mixed = self.mixed_post_norm(residual + attn_out)
+
+        residual = mixed
+        mixed = residual + self.ffn(self.ffn_norm(mixed))
+        mixed = self.token_se(mixed, mixed_mask)
+        next_ns = mixed[:, :self.num_ns, :]
+        return next_ns, next_seqs, next_masks
 
 
 class MultiSeqQueryGenerator(nn.Module):
@@ -1204,9 +1687,11 @@ class PCVRHyFormer(nn.Module):
         user_dense_dim: int,
         item_dense_dim: int,
         seq_vocab_sizes: "dict[str, List[int]]",  # {domain: [vocab_size_per_fid, ...]}
+        seq_feature_ids: Optional["dict[str, List[int]]"] = None,
+        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
         # NS grouping config (grouped by fid index)
-        user_ns_groups: List[List[int]],
-        item_ns_groups: List[List[int]],
+        user_ns_groups: Optional[List[List[int]]] = None,
+        item_ns_groups: Optional[List[List[int]]] = None,
         # Model hyperparameters
         d_model: int = 64,
         emb_dim: int = 64,
@@ -1234,6 +1719,11 @@ class PCVRHyFormer(nn.Module):
         use_target_aware_seq: bool = False,
         use_seq_domain_gate: bool = False,
         use_ns_seq_modulation: bool = False,
+        use_taac_v7: bool = False,
+        no_dense_groups: bool = False,
+        no_semantic_seq: bool = False,
+        no_domain_gate: bool = False,
+        no_lowrank_cross_head: bool = False,
     ) -> None:
         super().__init__()
 
@@ -1252,6 +1742,27 @@ class PCVRHyFormer(nn.Module):
         self.use_target_aware_seq = use_target_aware_seq
         self.use_seq_domain_gate = use_seq_domain_gate
         self.use_ns_seq_modulation = use_ns_seq_modulation
+        self.use_taac_v7 = use_taac_v7
+        self.no_dense_groups = no_dense_groups
+        self.no_semantic_seq = no_semantic_seq
+        self.no_domain_gate = no_domain_gate
+        self.no_lowrank_cross_head = no_lowrank_cross_head
+        self.use_semantic_seq = use_taac_v7 and not no_semantic_seq
+        self.use_dense_groups = use_taac_v7 and not no_dense_groups
+        self.use_taac_domain_gate = use_taac_v7 and not no_domain_gate
+        self.use_lowrank_cross_head = use_taac_v7 and not no_lowrank_cross_head
+
+        if user_ns_groups is None:
+            user_ns_groups = [[i] for i in range(len(user_int_feature_specs))]
+        if item_ns_groups is None:
+            item_ns_groups = [[i] for i in range(len(item_int_feature_specs))]
+        if seq_feature_ids is None:
+            seq_feature_ids = {
+                domain: list(range(len(vocab_sizes)))
+                for domain, vocab_sizes in seq_vocab_sizes.items()
+            }
+        if user_dense_feature_specs is None:
+            user_dense_feature_specs = []
 
         # ================== NS Tokens Construction ==================
 
@@ -1306,6 +1817,11 @@ class PCVRHyFormer(nn.Module):
         # User dense feature projection (if available)
         self.has_user_dense = user_dense_dim > 0
         if self.has_user_dense:
+            if self.use_dense_groups:
+                self.user_dense_group_projector = DenseGroupProjector(
+                    feature_specs=user_dense_feature_specs,
+                    d_model=d_model,
+                )
             self.user_dense_proj = nn.Sequential(
                 nn.Linear(user_dense_dim, d_model),
                 nn.LayerNorm(d_model),
@@ -1320,12 +1836,15 @@ class PCVRHyFormer(nn.Module):
             )
 
         # Total NS token count
-        self.num_ns = (num_user_ns + (1 if self.has_user_dense else 0)
+        user_dense_tokens = 3 if (self.has_user_dense and self.use_dense_groups) else (
+            1 if self.has_user_dense else 0
+        )
+        self.num_ns = (num_user_ns + user_dense_tokens
                        + num_item_ns + (1 if self.has_item_dense else 0))
 
         # ================== Check d_model % T == 0 constraint (full mode only) ==================
         T = num_queries * self.num_sequences + self.num_ns
-        if rank_mixer_mode == 'full' and d_model % T != 0:
+        if (not self.use_taac_v7) and rank_mixer_mode == 'full' and d_model % T != 0:
             valid_T_values = [t for t in range(1, d_model + 1) if d_model % t == 0]
             raise ValueError(
                 f"d_model={d_model} must be divisible by T=num_queries*num_sequences+num_ns="
@@ -1371,47 +1890,95 @@ class PCVRHyFormer(nn.Module):
 
         for domain in self.seq_domains:
             vs = seq_vocab_sizes[domain]
-            embs, idx_map, is_id = _make_seq_embs(vs)
-            self._seq_embs[domain] = embs
-            self._seq_emb_index[domain] = idx_map
-            self._seq_is_id[domain] = is_id
             self._seq_vocab_sizes[domain] = vs
-            self._seq_proj[domain] = nn.Sequential(
-                nn.Linear(len(vs) * emb_dim, d_model),
-                nn.LayerNorm(d_model),
+            if self.use_semantic_seq:
+                self._seq_embs[domain] = nn.ModuleList()
+                self._seq_emb_index[domain] = [-1] * len(vs)
+                self._seq_is_id[domain] = [False] * len(vs)
+            else:
+                embs, idx_map, is_id = _make_seq_embs(vs)
+                self._seq_embs[domain] = embs
+                self._seq_emb_index[domain] = idx_map
+                self._seq_is_id[domain] = is_id
+                self._seq_proj[domain] = nn.Sequential(
+                    nn.Linear(len(vs) * emb_dim, d_model),
+                    nn.LayerNorm(d_model),
+                )
+
+        if self.use_semantic_seq:
+            self.semantic_seq_embedder = SemanticSeqEmbedder(
+                seq_vocab_sizes=seq_vocab_sizes,
+                seq_feature_ids=seq_feature_ids,
+                d_model=d_model,
+                emb_dim=emb_dim,
+                emb_skip_threshold=emb_skip_threshold,
+                dropout=dropout_rate,
             )
 
         # ================== Time Interval Bucket Embedding (optional) ==================
         if num_time_buckets > 0:
             self.time_embedding = nn.Embedding(num_time_buckets, d_model, padding_idx=0)
 
-        # ================== HyFormer Components ==================
-        # MultiSeqQueryGenerator
-        self.query_generator = MultiSeqQueryGenerator(
-            d_model=d_model,
-            num_ns=self.num_ns,
-            num_queries=num_queries,
-            num_sequences=self.num_sequences,
-            hidden_mult=hidden_mult,
-        )
-
-        # MultiSeqHyFormerBlock stack
-        self.blocks = nn.ModuleList([
-            MultiSeqHyFormerBlock(
+        # ================== HyFormer / TAAC Backbone Components ==================
+        if self.use_taac_v7:
+            self.query_generator = None
+            self.blocks = nn.ModuleList()
+            self.taac_blocks = nn.ModuleList([
+                HomogeneousHybridBlock(
+                    d_model=d_model,
+                    num_heads=num_heads,
+                    num_ns=self.num_ns,
+                    num_sequences=self.num_sequences,
+                    seq_encoder_type=seq_encoder_type,
+                    hidden_mult=hidden_mult,
+                    dropout=dropout_rate,
+                    top_k=seq_top_k,
+                    causal=seq_causal,
+                    mixed_recent_k=32,
+                )
+                for _ in range(num_hyformer_blocks)
+            ])
+            if self.use_taac_domain_gate:
+                self.taac_domain_gates = nn.ModuleList([
+                    DomainGate(d_model, self.num_sequences)
+                    for _ in range(num_hyformer_blocks)
+                ])
+            self.taac_ns_recalibration = TokenSE(self.num_ns)
+            if self.use_lowrank_cross_head:
+                self.lowrank_cross = LowRankCrossNet(d_model, num_layers=2, rank=d_model // 2)
+                self.advanced_prediction_head = AdvancedPredictionHead(
+                    d_model=d_model,
+                    action_num=action_num,
+                    dropout=dropout_rate,
+                )
+        else:
+            # MultiSeqQueryGenerator
+            self.query_generator = MultiSeqQueryGenerator(
                 d_model=d_model,
-                num_heads=num_heads,
-                num_queries=num_queries,
                 num_ns=self.num_ns,
+                num_queries=num_queries,
                 num_sequences=self.num_sequences,
-                seq_encoder_type=seq_encoder_type,
                 hidden_mult=hidden_mult,
-                dropout=dropout_rate,
-                top_k=seq_top_k,
-                causal=seq_causal,
-                rank_mixer_mode=rank_mixer_mode,
             )
-            for _ in range(num_hyformer_blocks)
-        ])
+
+            # MultiSeqHyFormerBlock stack
+            self.blocks = nn.ModuleList([
+                MultiSeqHyFormerBlock(
+                    d_model=d_model,
+                    num_heads=num_heads,
+                    num_queries=num_queries,
+                    num_ns=self.num_ns,
+                    num_sequences=self.num_sequences,
+                    seq_encoder_type=seq_encoder_type,
+                    hidden_mult=hidden_mult,
+                    dropout=dropout_rate,
+                    top_k=seq_top_k,
+                    causal=seq_causal,
+                    rank_mixer_mode=rank_mixer_mode,
+                )
+                for _ in range(num_hyformer_blocks)
+            ])
+            self.taac_blocks = nn.ModuleList()
 
         # ================== RoPE ==================
         if use_rope:
@@ -1420,11 +1987,12 @@ class PCVRHyFormer(nn.Module):
         else:
             self.rotary_emb = None
 
-        # Output projection
-        self.output_proj = nn.Sequential(
-            nn.Linear(num_queries * self.num_sequences * d_model, d_model),
-            nn.LayerNorm(d_model),
-        )
+        # Output projection (legacy HyFormer path only).
+        if not self.use_taac_v7:
+            self.output_proj = nn.Sequential(
+                nn.Linear(num_queries * self.num_sequences * d_model, d_model),
+                nn.LayerNorm(d_model),
+            )
 
         # ================== Experimental Structure Branches ==================
         # Target-aware branch: use the candidate/item NS summary as query and
@@ -1485,10 +2053,18 @@ class PCVRHyFormer(nn.Module):
             def _count_filtered(vocab_sizes, emb_index):
                 filtered = sum(1 for idx in emb_index if idx == -1)
                 return filtered, len(vocab_sizes)
-            for domain in self.seq_domains:
-                f, t = _count_filtered(self._seq_vocab_sizes[domain], self._seq_emb_index[domain])
-                if f > 0:
-                    logging.info(f"emb_skip_threshold={emb_skip_threshold}: {domain} skipped {f}/{t} features")
+            if self.use_semantic_seq:
+                for domain in self.seq_domains:
+                    skipped = self.semantic_seq_embedder.skipped_roles.get(domain, 0)
+                    if skipped > 0:
+                        logging.info(
+                            f"emb_skip_threshold={emb_skip_threshold}: "
+                            f"{domain} semantic roles skipped {skipped}")
+            else:
+                for domain in self.seq_domains:
+                    f, t = _count_filtered(self._seq_vocab_sizes[domain], self._seq_emb_index[domain])
+                    if f > 0:
+                        logging.info(f"emb_skip_threshold={emb_skip_threshold}: {domain} skipped {f}/{t} features")
             for name, tokenizer in [
                 ("user_ns", self.user_ns_tokenizer),
                 ("item_ns", self.item_ns_tokenizer),
@@ -1500,10 +2076,13 @@ class PCVRHyFormer(nn.Module):
 
     def _init_params(self) -> None:
         """Applies Xavier initialization to all embedding weights."""
-        for domain in self.seq_domains:
-            for emb in self._seq_embs[domain]:
-                nn.init.xavier_normal_(emb.weight.data)
-                emb.weight.data[0, :] = 0
+        if self.use_semantic_seq:
+            self.semantic_seq_embedder.init_embedding_weights()
+        else:
+            for domain in self.seq_domains:
+                for emb in self._seq_embs[domain]:
+                    nn.init.xavier_normal_(emb.weight.data)
+                    emb.weight.data[0, :] = 0
 
         for tokenizer in [self.user_ns_tokenizer, self.item_ns_tokenizer]:
             for emb in tokenizer.embs:
@@ -1532,16 +2111,8 @@ class PCVRHyFormer(nn.Module):
         skip_count = 0
         reinit_ptrs = set()
 
-        for emb_list, vocab_sizes, emb_index in [
-            (self._seq_embs[d], self._seq_vocab_sizes[d], self._seq_emb_index[d])
-            for d in self.seq_domains
-        ]:
-            for i, vs in enumerate(vocab_sizes):
-                real_idx = emb_index[i]
-                if real_idx == -1:
-                    # Skipped by emb_skip_threshold, no embedding to reinit
-                    continue
-                emb = emb_list[real_idx]
+        if self.use_semantic_seq:
+            for vs, emb in self.semantic_seq_embedder.iter_role_embeddings():
                 if int(vs) > cardinality_threshold:
                     nn.init.xavier_normal_(emb.weight.data)
                     emb.weight.data[0, :] = 0
@@ -1549,6 +2120,24 @@ class PCVRHyFormer(nn.Module):
                     reinit_count += 1
                 else:
                     skip_count += 1
+        else:
+            for emb_list, vocab_sizes, emb_index in [
+                (self._seq_embs[d], self._seq_vocab_sizes[d], self._seq_emb_index[d])
+                for d in self.seq_domains
+            ]:
+                for i, vs in enumerate(vocab_sizes):
+                    real_idx = emb_index[i]
+                    if real_idx == -1:
+                        # Skipped by emb_skip_threshold, no embedding to reinit
+                        continue
+                    emb = emb_list[real_idx]
+                    if int(vs) > cardinality_threshold:
+                        nn.init.xavier_normal_(emb.weight.data)
+                        emb.weight.data[0, :] = 0
+                        reinit_ptrs.add(emb.weight.data_ptr())
+                        reinit_count += 1
+                    else:
+                        skip_count += 1
 
         for tokenizer, specs in [
             (self.user_ns_tokenizer, self.user_ns_tokenizer.feature_specs),
@@ -1619,6 +2208,87 @@ class PCVRHyFormer(nn.Module):
             token_emb = token_emb + self.time_embedding(time_bucket_ids)
 
         return token_emb
+
+    def _embed_seq_domain_taac_v7(
+        self,
+        domain: str,
+        seq: torch.Tensor,
+        time_bucket_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Embeds a sequence domain with the TAAC v7 semantic role embedder."""
+        if self.use_semantic_seq:
+            time_embedding = self.time_embedding if self.num_time_buckets > 0 else None
+            return self.semantic_seq_embedder(
+                domain,
+                seq,
+                time_bucket_ids,
+                time_embedding=time_embedding,
+            )
+        return self._embed_seq_domain(
+            seq,
+            self._seq_embs[domain],
+            self._seq_proj[domain],
+            self._seq_is_id[domain],
+            self._seq_emb_index[domain],
+            time_bucket_ids,
+        )
+
+    def _build_ns_tokens(
+        self,
+        inputs: ModelInput,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Builds NS tokens and returns (ns_tokens, user_ns, item_ns)."""
+        user_ns = self.user_ns_tokenizer(inputs.user_int_feats)
+        item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
+
+        ns_parts = [user_ns]
+        if self.has_user_dense:
+            if self.use_dense_groups:
+                user_dense_tok = self.user_dense_group_projector(inputs.user_dense_feats)
+            else:
+                user_dense_tok = F.silu(
+                    self.user_dense_proj(inputs.user_dense_feats)
+                ).unsqueeze(1)
+            ns_parts.append(user_dense_tok)
+        ns_parts.append(item_ns)
+        if self.has_item_dense:
+            item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)
+            ns_parts.append(item_dense_tok)
+
+        ns_tokens = torch.cat(ns_parts, dim=1)
+        return ns_tokens, user_ns, item_ns
+
+    def _build_seq_tokens(
+        self,
+        inputs: ModelInput,
+        taac_v7: bool = False,
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        """Builds per-domain sequence tokens and padding masks."""
+        seq_tokens_list = []
+        seq_masks_list = []
+        for domain in self.seq_domains:
+            if taac_v7:
+                tokens = self._embed_seq_domain_taac_v7(
+                    domain,
+                    inputs.seq_data[domain],
+                    inputs.seq_time_buckets[domain],
+                )
+            else:
+                tokens = self._embed_seq_domain(
+                    inputs.seq_data[domain],
+                    self._seq_embs[domain],
+                    self._seq_proj[domain],
+                    self._seq_is_id[domain],
+                    self._seq_emb_index[domain],
+                    inputs.seq_time_buckets[domain],
+                )
+            seq_tokens_list.append(tokens)
+            mask = self._make_padding_mask(
+                inputs.seq_lens[domain],
+                inputs.seq_data[domain].shape[2],
+            )
+            seq_masks_list.append(mask)
+        return seq_tokens_list, seq_masks_list
 
     def _make_padding_mask(
         self, seq_len: torch.Tensor, max_len: int
@@ -1729,35 +2399,84 @@ class PCVRHyFormer(nn.Module):
 
         return output
 
+    def _run_taac_v7_blocks(
+        self,
+        ns_tokens: torch.Tensor,
+        seq_tokens_list: List[torch.Tensor],
+        seq_masks_list: List[torch.Tensor],
+        apply_dropout: bool = True,
+    ) -> Tuple[torch.Tensor, List[torch.Tensor], List[torch.Tensor]]:
+        """Runs the TAAC v7 homogeneous block stack."""
+        if apply_dropout:
+            ns_tokens = self.emb_dropout(ns_tokens)
+            seq_tokens_list = [self.emb_dropout(s) for s in seq_tokens_list]
+
+        curr_ns = ns_tokens
+        curr_seqs = seq_tokens_list
+        curr_masks = seq_masks_list
+
+        for i, block in enumerate(self.taac_blocks):
+            rope_cos_list = None
+            rope_sin_list = None
+            if self.rotary_emb is not None:
+                rope_cos_list = []
+                rope_sin_list = []
+                device = curr_seqs[0].device
+                for seq_i in curr_seqs:
+                    seq_len = seq_i.shape[1]
+                    cos, sin = self.rotary_emb(seq_len, device)
+                    rope_cos_list.append(cos)
+                    rope_sin_list.append(sin)
+
+            curr_ns, curr_seqs, curr_masks = block(
+                curr_ns,
+                curr_seqs,
+                curr_masks,
+                rope_cos_list=rope_cos_list,
+                rope_sin_list=rope_sin_list,
+            )
+            if self.use_taac_domain_gate:
+                curr_ns = self.taac_domain_gates[i](curr_ns, curr_seqs, curr_masks)
+
+        return curr_ns, curr_seqs, curr_masks
+
+    def _forward_taac_v7(
+        self,
+        inputs: ModelInput,
+        apply_dropout: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Runs the TAAC v7 / SPHINX+ path and returns (logits, embedding)."""
+        ns_tokens, _, _ = self._build_ns_tokens(inputs)
+        seq_tokens_list, seq_masks_list = self._build_seq_tokens(inputs, taac_v7=True)
+
+        ns_tokens, _, _ = self._run_taac_v7_blocks(
+            ns_tokens,
+            seq_tokens_list,
+            seq_masks_list,
+            apply_dropout=apply_dropout,
+        )
+
+        ns_tokens = self.taac_ns_recalibration(ns_tokens)
+        pooled = ns_tokens.mean(dim=1)
+        if self.use_lowrank_cross_head:
+            output = self.lowrank_cross(pooled)
+            logits = self.advanced_prediction_head(output)
+        else:
+            output = pooled
+            logits = self.clsfier(output)
+        return logits, output
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
+        if self.use_taac_v7:
+            logits, _ = self._forward_taac_v7(inputs, apply_dropout=self.training)
+            return logits
+
         # 1. NS tokens: grouped projection
-        user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
-        item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
-
-        ns_parts = [user_ns]
-        if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
-            ns_parts.append(user_dense_tok)
-        ns_parts.append(item_ns)
-        if self.has_item_dense:
-            item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)  # (B, 1, D)
-            ns_parts.append(item_dense_tok)
-
-        ns_tokens = torch.cat(ns_parts, dim=1)  # (B, num_ns, D)
+        ns_tokens, _, item_ns = self._build_ns_tokens(inputs)
 
         # 2. Embed each sequence domain (dynamic)
-        seq_tokens_list = []
-        seq_masks_list = []
-        for domain in self.seq_domains:
-            tokens = self._embed_seq_domain(
-                inputs.seq_data[domain],
-                self._seq_embs[domain], self._seq_proj[domain],
-                self._seq_is_id[domain], self._seq_emb_index[domain],
-                inputs.seq_time_buckets[domain])
-            seq_tokens_list.append(tokens)
-            mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
-            seq_masks_list.append(mask)
+        seq_tokens_list, seq_masks_list = self._build_seq_tokens(inputs)
 
         seq_tokens_list = self._apply_ns_seq_modulation(seq_tokens_list, ns_tokens)
 
@@ -1780,32 +2499,13 @@ class PCVRHyFormer(nn.Module):
 
     def predict(self, inputs: ModelInput) -> Tuple[torch.Tensor, torch.Tensor]:
         """Runs inference without dropout, returning both logits and embeddings."""
+        if self.use_taac_v7:
+            return self._forward_taac_v7(inputs, apply_dropout=False)
+
         # Reuses forward logic but without dropout
-        user_ns = self.user_ns_tokenizer(inputs.user_int_feats)
-        item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
+        ns_tokens, _, item_ns = self._build_ns_tokens(inputs)
 
-        ns_parts = [user_ns]
-        if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
-            ns_parts.append(user_dense_tok)
-        ns_parts.append(item_ns)
-        if self.has_item_dense:
-            item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)
-            ns_parts.append(item_dense_tok)
-
-        ns_tokens = torch.cat(ns_parts, dim=1)
-
-        seq_tokens_list = []
-        seq_masks_list = []
-        for domain in self.seq_domains:
-            tokens = self._embed_seq_domain(
-                inputs.seq_data[domain],
-                self._seq_embs[domain], self._seq_proj[domain],
-                self._seq_is_id[domain], self._seq_emb_index[domain],
-                inputs.seq_time_buckets[domain])
-            seq_tokens_list.append(tokens)
-            mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
-            seq_masks_list.append(mask)
+        seq_tokens_list, seq_masks_list = self._build_seq_tokens(inputs)
 
         seq_tokens_list = self._apply_ns_seq_modulation(seq_tokens_list, ns_tokens)
 
