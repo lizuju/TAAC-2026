@@ -548,6 +548,7 @@ class SemanticSeqEmbedder(nn.Module):
         d_model: int,
         emb_dim: int,
         emb_skip_threshold: int = 0,
+        semantic_hash_bucket_size: int = 500000,
         dropout: float = 0.0,
     ) -> None:
         super().__init__()
@@ -555,6 +556,7 @@ class SemanticSeqEmbedder(nn.Module):
         self.seq_feature_ids = seq_feature_ids
         self.d_model = d_model
         self.emb_dim = emb_dim
+        self.semantic_hash_bucket_size = semantic_hash_bucket_size
         self.dropout = nn.Dropout(dropout)
         self.domain_to_idx = {domain: i for i, domain in enumerate(self.seq_domains)}
         self.domain_embedding = nn.Embedding(len(self.seq_domains), d_model)
@@ -567,7 +569,9 @@ class SemanticSeqEmbedder(nn.Module):
         self.stat_projs = nn.ModuleDict()
         self.role_indices: Dict[str, Dict[str, Union[int, List[int], None]]] = {}
         self.role_vocab_sizes: Dict[str, Dict[str, Optional[int]]] = {}
+        self.role_hash_sizes: Dict[str, Dict[str, Optional[int]]] = {}
         self.skipped_roles: Dict[str, int] = {}
+        self.hashed_roles: Dict[str, int] = {}
 
         for domain in self.seq_domains:
             fids = seq_feature_ids.get(domain, [])
@@ -576,7 +580,9 @@ class SemanticSeqEmbedder(nn.Module):
             role_cfg = self.ROLE_MAP.get(domain, {})
             self.role_indices[domain] = {'item': None, 'action': None, 'stat': []}
             self.role_vocab_sizes[domain] = {'item': None, 'action': None}
+            self.role_hash_sizes[domain] = {'item': None, 'action': None}
             skipped = 0
+            hashed = 0
 
             for role in ('item', 'action'):
                 fid = role_cfg.get(role)
@@ -586,10 +592,23 @@ class SemanticSeqEmbedder(nn.Module):
                 vs = int(vocab_sizes[idx])
                 self.role_indices[domain][role] = idx
                 self.role_vocab_sizes[domain][role] = vs
-                if vs <= 0 or (emb_skip_threshold > 0 and vs > emb_skip_threshold):
+                if vs <= 0:
                     skipped += 1
                     continue
-                emb = nn.Embedding(vs + 1, emb_dim, padding_idx=0)
+                use_hash = (
+                    semantic_hash_bucket_size > 0
+                    and (
+                        vs > semantic_hash_bucket_size
+                        or (emb_skip_threshold > 0 and vs > emb_skip_threshold)
+                    )
+                )
+                if use_hash:
+                    num_embeddings = semantic_hash_bucket_size + 1
+                    self.role_hash_sizes[domain][role] = semantic_hash_bucket_size
+                    hashed += 1
+                else:
+                    num_embeddings = vs + 1
+                emb = nn.Embedding(num_embeddings, emb_dim, padding_idx=0)
                 proj = nn.Sequential(nn.Linear(emb_dim, d_model), nn.LayerNorm(d_model))
                 if role == 'item':
                     self.item_embs[domain] = emb
@@ -610,6 +629,7 @@ class SemanticSeqEmbedder(nn.Module):
                     nn.LayerNorm(d_model),
                 )
             self.skipped_roles[domain] = skipped
+            self.hashed_roles[domain] = hashed
 
     def init_embedding_weights(self) -> None:
         for emb in list(self.item_embs.values()) + list(self.action_embs.values()):
@@ -627,6 +647,24 @@ class SemanticSeqEmbedder(nn.Module):
             if vs is not None:
                 yield int(vs), emb
 
+    def _role_ids(self, domain: str, role: str, raw_ids: torch.Tensor) -> torch.Tensor:
+        """Map raw ids to embedding ids, preserving 0 as padding.
+
+        High-cardinality semantic roles use hash buckets instead of being
+        dropped. Non-zero ids map to [1, bucket_size], while 0 remains padding.
+        """
+        hash_size = self.role_hash_sizes[domain].get(role)
+        raw_ids = raw_ids.long()
+        if hash_size is None:
+            vs = self.role_vocab_sizes[domain].get(role)
+            if vs is None:
+                return raw_ids
+            valid = (raw_ids > 0) & (raw_ids <= int(vs))
+            return torch.where(valid, raw_ids, torch.zeros_like(raw_ids))
+        nonzero = raw_ids > 0
+        hashed = ((torch.clamp(raw_ids, min=1) - 1) % hash_size) + 1
+        return torch.where(nonzero, hashed, torch.zeros_like(raw_ids))
+
     def forward(
         self,
         domain: str,
@@ -640,12 +678,14 @@ class SemanticSeqEmbedder(nn.Module):
 
         item_idx = indices['item']
         if isinstance(item_idx, int) and domain in self.item_embs:
-            item_e = self.item_embs[domain](seq[:, item_idx, :])
+            item_ids = self._role_ids(domain, 'item', seq[:, item_idx, :])
+            item_e = self.item_embs[domain](item_ids)
             token = token + self.item_projs[domain](self.dropout(item_e))
 
         action_idx = indices['action']
         if isinstance(action_idx, int) and domain in self.action_embs:
-            action_e = self.action_embs[domain](seq[:, action_idx, :])
+            action_ids = self._role_ids(domain, 'action', seq[:, action_idx, :])
+            action_e = self.action_embs[domain](action_ids)
             token = token + self.action_projs[domain](self.dropout(action_e))
 
         stat_indices = indices['stat']
@@ -679,10 +719,10 @@ class TokenSE(nn.Module):
         score = x.mean(dim=-1)  # (B, T)
         if padding_mask is not None:
             score = score.masked_fill(padding_mask, 0.0)
-        gate = torch.sigmoid(self.fc2(F.silu(self.fc1(score)))).unsqueeze(-1)
+        gate = 0.1 * torch.tanh(self.fc2(F.silu(self.fc1(score)))).unsqueeze(-1)
         if padding_mask is not None:
             gate = gate.masked_fill(padding_mask.unsqueeze(-1), 0.0)
-        return x * gate
+        return x * (1.0 + gate)
 
 
 class DomainGate(nn.Module):
@@ -1724,6 +1764,7 @@ class PCVRHyFormer(nn.Module):
         no_semantic_seq: bool = False,
         no_domain_gate: bool = False,
         no_lowrank_cross_head: bool = False,
+        semantic_hash_bucket_size: int = 500000,
     ) -> None:
         super().__init__()
 
@@ -1747,6 +1788,7 @@ class PCVRHyFormer(nn.Module):
         self.no_semantic_seq = no_semantic_seq
         self.no_domain_gate = no_domain_gate
         self.no_lowrank_cross_head = no_lowrank_cross_head
+        self.semantic_hash_bucket_size = semantic_hash_bucket_size
         self.use_semantic_seq = use_taac_v7 and not no_semantic_seq
         self.use_dense_groups = use_taac_v7 and not no_dense_groups
         self.use_taac_domain_gate = use_taac_v7 and not no_domain_gate
@@ -1912,6 +1954,7 @@ class PCVRHyFormer(nn.Module):
                 d_model=d_model,
                 emb_dim=emb_dim,
                 emb_skip_threshold=emb_skip_threshold,
+                semantic_hash_bucket_size=semantic_hash_bucket_size,
                 dropout=dropout_rate,
             )
 
@@ -2056,10 +2099,15 @@ class PCVRHyFormer(nn.Module):
             if self.use_semantic_seq:
                 for domain in self.seq_domains:
                     skipped = self.semantic_seq_embedder.skipped_roles.get(domain, 0)
+                    hashed = self.semantic_seq_embedder.hashed_roles.get(domain, 0)
                     if skipped > 0:
                         logging.info(
                             f"emb_skip_threshold={emb_skip_threshold}: "
                             f"{domain} semantic roles skipped {skipped}")
+                    if hashed > 0:
+                        logging.info(
+                            f"semantic_hash_bucket_size={semantic_hash_bucket_size}: "
+                            f"{domain} semantic roles hashed {hashed}")
             else:
                 for domain in self.seq_domains:
                     f, t = _count_filtered(self._seq_vocab_sizes[domain], self._seq_emb_index[domain])

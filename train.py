@@ -158,6 +158,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--no_lowrank_cross_head', action='store_true', default=False,
                         help='TAAC v7 ablation: use the original MLP classifier '
                              'instead of LowRankCrossNet + AdvancedPredictionHead.')
+    parser.add_argument('--semantic_hash_bucket_size', type=int, default=500000,
+                        help='TAAC v7 semantic sequence embedder hash bucket size '
+                             'for high-cardinality item/action roles. Keeps padding '
+                             'id 0 unchanged. Set <=0 to disable role hashing.')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -336,6 +340,7 @@ def main() -> None:
         "no_semantic_seq": args.no_semantic_seq,
         "no_domain_gate": args.no_domain_gate,
         "no_lowrank_cross_head": args.no_lowrank_cross_head,
+        "semantic_hash_bucket_size": args.semantic_hash_bucket_size,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)
