@@ -13,7 +13,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --use_global_time_features \
     --loss_type focal \
     --focal_alpha 0.25 \
-    --focal_gamma 1.0 \
+    --focal_gamma 0.25 \
     --num_workers 8 \
     "$@"
 
