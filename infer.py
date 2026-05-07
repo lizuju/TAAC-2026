@@ -10,28 +10,6 @@ with the CLI defaults in ``train.py``).
 
 Only the Parquet data format is supported.
 
-Inference Version Notes:
-    baseline:
-        ``train_config.json`` has all three experimental structure switches
-        set to False or absent.
-    target-aware:
-        ``use_target_aware_seq=True``. The candidate/item NS summary queries
-        each behavior sequence and contributes an additional history vector.
-    domain-gate:
-        ``use_seq_domain_gate=True``. The model learns per-sample weights for
-        sequence domains before the final output projection.
-    ns-modulation:
-        ``use_ns_seq_modulation=True``. Non-sequence context lightly modulates
-        sequence tokens before query generation.
-    taac-v7:
-        ``use_taac_v7=True``. Inference rebuilds the SPHINX+ path with
-        dense-group tokens, semantic sequence embeddings, homogeneous hybrid
-        blocks, DomainGate, and the optional LowRankCrossNet head.
-
-    ``infer.py`` does not manually choose a version. It only reads
-    ``checkpoint/train_config.json``. Therefore whatever switch was enabled
-    by ``run.sh`` during training is the structure rebuilt during inference.
-
 Environment variables:
     MODEL_OUTPUT_PATH  Checkpoint directory (points at the ``global_step``
                        sub-directory containing ``model.pt`` / ``train_config.json``).
@@ -87,22 +65,12 @@ _FALLBACK_MODEL_CFG = {
     'rope_base': 10000.0,
     'emb_skip_threshold': 0,
     'seq_id_threshold': 10000,
+    'use_global_time_features': False,
+    'use_global_day_bucket': False,
+    'use_global_seq_len_features': False,
     'ns_tokenizer_type': 'rankmixer',
     'user_ns_tokens': 0,
     'item_ns_tokens': 0,
-    'use_target_aware_seq': False,
-    'use_seq_domain_gate': False,
-    'use_ns_seq_modulation': False,
-    'use_taac_v7': False,
-    'no_dense_groups': False,
-    'no_semantic_seq': False,
-    'no_domain_gate': False,
-    'no_lowrank_cross_head': False,
-    'semantic_hash_bucket_size': 500000,
-    'use_semantic_other': False,
-    'semantic_role_dropout': 0.0,
-    'taac_cross_recent_k': 0,
-    'taac_residual_scale_init': 0.0,
 }
 
 _FALLBACK_SEQ_MAX_LENS = 'seq_a:256,seq_b:256,seq_c:512,seq_d:512'
@@ -262,8 +230,6 @@ def build_model(
         user_dense_dim=dataset.user_dense_schema.total_dim,
         item_dense_dim=dataset.item_dense_schema.total_dim,
         seq_vocab_sizes=dataset.seq_domain_vocab_sizes,
-        seq_feature_ids=dataset.sideinfo_fids,
-        user_dense_feature_specs=dataset.user_dense_schema.entries,
         user_ns_groups=user_ns_groups,
         item_ns_groups=item_ns_groups,
         **model_cfg,
@@ -334,6 +300,7 @@ def _batch_to_model_input(
         item_int_feats=device_batch['item_int_feats'],
         user_dense_feats=device_batch['user_dense_feats'],
         item_dense_feats=device_batch['item_dense_feats'],
+        timestamp=device_batch['timestamp'],
         seq_data=seq_data,
         seq_lens=seq_lens,
         seq_time_buckets=seq_time_buckets,

@@ -75,7 +75,7 @@ def parse_args() -> argparse.Namespace:
                         help='Shuffle buffer size, in units of batches. '
                              'Lower values reduce memory usage.')
     parser.add_argument('--train_ratio', type=float, default=1.0,
-                        help='Fraction of training Row Groups to use (takes the first N%%)')
+                        help='Fraction of training Row Groups to use (takes the first N%)')
     parser.add_argument('--valid_ratio', type=float, default=0.1,
                         help='Fraction of all Row Groups used for validation (takes the tail)')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
@@ -133,47 +133,12 @@ def parse_args() -> argparse.Namespace:
                         help='Enable RoPE positional encoding in sequence attention')
     parser.add_argument('--rope_base', type=float, default=10000.0,
                         help='RoPE base frequency (default 10000)')
-    parser.add_argument('--use_target_aware_seq', action='store_true', default=False,
-                        help='Enable target-aware sequence attention: item NS token '
-                             'queries each behavior sequence and adds the summary '
-                             'to the final HyFormer representation.')
-    parser.add_argument('--use_seq_domain_gate', action='store_true', default=False,
-                        help='Enable sequence-domain gating over seq_a/seq_b/seq_c/seq_d '
-                             'query outputs before the final projection.')
-    parser.add_argument('--use_ns_seq_modulation', action='store_true', default=False,
-                        help='Enable lightweight NS-conditioned FiLM modulation on '
-                             'sequence tokens before query generation.')
-    parser.add_argument('--use_taac_v7', action='store_true', default=False,
-                        help='Enable the TAAC v7 / SPHINX+ backbone: dense-group '
-                             'tokens, semantic sequence embedding, homogeneous '
-                             'hybrid blocks, DomainGate, and LowRankCrossNet head.')
-    parser.add_argument('--no_dense_groups', action='store_true', default=False,
-                        help='TAAC v7 ablation: use the original single Linear '
-                             'projection for user_dense instead of 3 dense-group tokens.')
-    parser.add_argument('--no_semantic_seq', action='store_true', default=False,
-                        help='TAAC v7 ablation: use the original concat+project '
-                             'sequence embedding instead of role-aware semantic embedding.')
-    parser.add_argument('--no_domain_gate', action='store_true', default=False,
-                        help='TAAC v7 ablation: disable the post-block DomainGate residual.')
-    parser.add_argument('--no_lowrank_cross_head', action='store_true', default=False,
-                        help='TAAC v7 ablation: use the original MLP classifier '
-                             'instead of LowRankCrossNet + AdvancedPredictionHead.')
-    parser.add_argument('--semantic_hash_bucket_size', type=int, default=500000,
-                        help='TAAC v7 semantic sequence embedder hash bucket size '
-                             'for high-cardinality item/action roles. Keeps padding '
-                             'id 0 unchanged. Set <=0 to disable role hashing.')
-    parser.add_argument('--use_semantic_other', action='store_true', default=False,
-                        help='TAAC v7: encode selected non-time, non-item/action/stat '
-                             'sequence side-info fields instead of ignoring them.')
-    parser.add_argument('--semantic_role_dropout', type=float, default=0.0,
-                        help='TAAC v7: drop whole semantic item/other role channels '
-                             'during training to reduce high-cardinality ID memorization.')
-    parser.add_argument('--taac_cross_recent_k', type=int, default=0,
-                        help='TAAC v7: if >0, NS cross-attention reads only the most '
-                             'recent K valid tokens per sequence domain instead of all history.')
-    parser.add_argument('--taac_residual_scale_init', type=float, default=0.0,
-                        help='TAAC v7: initial residual scale for new cross-attn, '
-                             'mixed-attn and FFN branches. 0 starts as near no-op.')
+    parser.add_argument('--use_global_time_features', action='store_true', default=False,
+                        help='Add cyclic global timestamp features to the final representation')
+    parser.add_argument('--use_global_day_bucket', action='store_true', default=False,
+                        help='Add a coarse absolute day bucket embedding from timestamp')
+    parser.add_argument('--use_global_seq_len_features', action='store_true', default=False,
+                        help='Add per-domain sequence length features to the final representation')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -320,8 +285,6 @@ def main() -> None:
         "user_dense_dim": pcvr_dataset.user_dense_schema.total_dim,
         "item_dense_dim": pcvr_dataset.item_dense_schema.total_dim,
         "seq_vocab_sizes": pcvr_dataset.seq_domain_vocab_sizes,
-        "seq_feature_ids": pcvr_dataset.sideinfo_fids,
-        "user_dense_feature_specs": pcvr_dataset.user_dense_schema.entries,
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
         "d_model": args.d_model,
@@ -341,22 +304,12 @@ def main() -> None:
         "rope_base": args.rope_base,
         "emb_skip_threshold": args.emb_skip_threshold,
         "seq_id_threshold": args.seq_id_threshold,
+        "use_global_time_features": args.use_global_time_features,
+        "use_global_day_bucket": args.use_global_day_bucket,
+        "use_global_seq_len_features": args.use_global_seq_len_features,
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
-        "use_target_aware_seq": args.use_target_aware_seq,
-        "use_seq_domain_gate": args.use_seq_domain_gate,
-        "use_ns_seq_modulation": args.use_ns_seq_modulation,
-        "use_taac_v7": args.use_taac_v7,
-        "no_dense_groups": args.no_dense_groups,
-        "no_semantic_seq": args.no_semantic_seq,
-        "no_domain_gate": args.no_domain_gate,
-        "no_lowrank_cross_head": args.no_lowrank_cross_head,
-        "semantic_hash_bucket_size": args.semantic_hash_bucket_size,
-        "use_semantic_other": args.use_semantic_other,
-        "semantic_role_dropout": args.semantic_role_dropout,
-        "taac_cross_recent_k": args.taac_cross_recent_k,
-        "taac_residual_scale_init": args.taac_residual_scale_init,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)

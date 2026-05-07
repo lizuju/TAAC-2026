@@ -5,24 +5,17 @@ export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
 # ---- Active config: RankMixer NS tokenizer (no ns_groups.json required) ----
 python3 -u "${SCRIPT_DIR}/train.py" \
     --ns_tokenizer_type rankmixer \
-    --user_ns_tokens 4 \
-    --item_ns_tokens 3 \
+    --user_ns_tokens 5 \
+    --item_ns_tokens 2 \
     --num_queries 2 \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
+    --use_global_time_features \
+    --use_global_seq_len_features \
+    --loss_type focal \
+    --focal_alpha 0.25 \
+    --focal_gamma 0.25 \
     --num_workers 8 \
-    --num_hyformer_blocks 2 \
-    --num_epochs 2 \
-    --lr 0.00008 \
-    --sparse_lr 0.02 \
-    --dropout_rate 0.05 \
-    --patience 1 \
-    --semantic_hash_bucket_size 100000 \
-    --semantic_role_dropout 0.10 \
-    --taac_cross_recent_k 256 \
-    --taac_residual_scale_init 0.02 \
-    --use_taac_v7 \
-    --use_semantic_other \
     "$@"
 
 # ---- Alternative config: GroupNSTokenizer driven by ns_groups.json ----
