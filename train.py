@@ -162,6 +162,18 @@ def parse_args() -> argparse.Namespace:
                         help='TAAC v7 semantic sequence embedder hash bucket size '
                              'for high-cardinality item/action roles. Keeps padding '
                              'id 0 unchanged. Set <=0 to disable role hashing.')
+    parser.add_argument('--use_semantic_other', action='store_true', default=False,
+                        help='TAAC v7: encode selected non-time, non-item/action/stat '
+                             'sequence side-info fields instead of ignoring them.')
+    parser.add_argument('--semantic_role_dropout', type=float, default=0.0,
+                        help='TAAC v7: drop whole semantic item/other role channels '
+                             'during training to reduce high-cardinality ID memorization.')
+    parser.add_argument('--taac_cross_recent_k', type=int, default=0,
+                        help='TAAC v7: if >0, NS cross-attention reads only the most '
+                             'recent K valid tokens per sequence domain instead of all history.')
+    parser.add_argument('--taac_residual_scale_init', type=float, default=0.0,
+                        help='TAAC v7: initial residual scale for new cross-attn, '
+                             'mixed-attn and FFN branches. 0 starts as near no-op.')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -341,6 +353,10 @@ def main() -> None:
         "no_domain_gate": args.no_domain_gate,
         "no_lowrank_cross_head": args.no_lowrank_cross_head,
         "semantic_hash_bucket_size": args.semantic_hash_bucket_size,
+        "use_semantic_other": args.use_semantic_other,
+        "semantic_role_dropout": args.semantic_role_dropout,
+        "taac_cross_recent_k": args.taac_cross_recent_k,
+        "taac_residual_scale_init": args.taac_residual_scale_init,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)

@@ -99,6 +99,10 @@ _FALLBACK_MODEL_CFG = {
     'no_domain_gate': False,
     'no_lowrank_cross_head': False,
     'semantic_hash_bucket_size': 500000,
+    'use_semantic_other': False,
+    'semantic_role_dropout': 0.0,
+    'taac_cross_recent_k': 0,
+    'taac_residual_scale_init': 0.0,
 }
 
 _FALLBACK_SEQ_MAX_LENS = 'seq_a:256,seq_b:256,seq_c:512,seq_d:512'

@@ -12,8 +12,17 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --emb_skip_threshold 1000000 \
     --num_workers 8 \
     --num_hyformer_blocks 2 \
-    --lr 0.0002 \
+    --num_epochs 2 \
+    --lr 0.00008 \
+    --sparse_lr 0.02 \
+    --dropout_rate 0.05 \
+    --patience 1 \
+    --semantic_hash_bucket_size 100000 \
+    --semantic_role_dropout 0.10 \
+    --taac_cross_recent_k 256 \
+    --taac_residual_scale_init 0.02 \
     --use_taac_v7 \
+    --use_semantic_other \
     "$@"
 
 # ---- Alternative config: GroupNSTokenizer driven by ns_groups.json ----
