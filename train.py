@@ -137,6 +137,8 @@ def parse_args() -> argparse.Namespace:
                         help='Add cyclic global timestamp features to the final representation')
     parser.add_argument('--use_global_day_bucket', action='store_true', default=False,
                         help='Add a coarse absolute day bucket embedding from timestamp')
+    parser.add_argument('--use_global_seq_len_features', action='store_true', default=False,
+                        help='Add per-domain sequence length features to the final representation')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -304,6 +306,7 @@ def main() -> None:
         "seq_id_threshold": args.seq_id_threshold,
         "use_global_time_features": args.use_global_time_features,
         "use_global_day_bucket": args.use_global_day_bucket,
+        "use_global_seq_len_features": args.use_global_seq_len_features,
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,

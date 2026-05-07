@@ -1228,6 +1228,7 @@ class PCVRHyFormer(nn.Module):
         seq_id_threshold: int = 10000,
         use_global_time_features: bool = False,
         use_global_day_bucket: bool = False,
+        use_global_seq_len_features: bool = False,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1248,6 +1249,7 @@ class PCVRHyFormer(nn.Module):
         self.seq_id_threshold = seq_id_threshold
         self.use_global_time_features = use_global_time_features
         self.use_global_day_bucket = use_global_day_bucket
+        self.use_global_seq_len_features = use_global_seq_len_features
         self.ns_tokenizer_type = ns_tokenizer_type
 
         # ================== NS Tokens Construction ==================
@@ -1431,6 +1433,12 @@ class PCVRHyFormer(nn.Module):
             )
         if use_global_day_bucket:
             self.global_day_embedding = nn.Embedding(512, d_model)
+        if use_global_seq_len_features:
+            self.global_seq_len_proj = nn.Sequential(
+                nn.Linear(self.num_sequences * 2, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+            )
 
         # Dropout
         self.emb_dropout = nn.Dropout(dropout_rate)
@@ -1672,6 +1680,23 @@ class PCVRHyFormer(nn.Module):
             output = output + self.global_day_embedding(torch.remainder(day_ids, 512))
         return output
 
+    def _add_global_seq_len_features(
+        self,
+        output: torch.Tensor,
+        seq_lens: dict,
+        seq_data: dict,
+    ) -> torch.Tensor:
+        if not self.use_global_seq_len_features:
+            return output
+
+        len_feats = []
+        for domain in self.seq_domains:
+            lengths = seq_lens[domain].to(device=output.device, dtype=torch.float32)
+            max_len = float(seq_data[domain].shape[2])
+            len_feats.append(lengths / max_len)
+            len_feats.append(torch.log1p(lengths) / math.log1p(max_len))
+        return output + self.global_seq_len_proj(torch.stack(len_feats, dim=-1))
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1711,6 +1736,7 @@ class PCVRHyFormer(nn.Module):
             apply_dropout=self.training
         )
         output = self._add_global_time_features(output, inputs.timestamp)
+        output = self._add_global_seq_len_features(output, inputs.seq_lens, inputs.seq_data)
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
@@ -1752,6 +1778,7 @@ class PCVRHyFormer(nn.Module):
             apply_dropout=False
         )
         output = self._add_global_time_features(output, inputs.timestamp)
+        output = self._add_global_seq_len_features(output, inputs.seq_lens, inputs.seq_data)
 
         logits = self.clsfier(output)
         return logits, output
