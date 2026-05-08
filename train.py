@@ -129,6 +129,11 @@ def parse_args() -> argparse.Namespace:
                              'full = token mixing + per-token FFN (requires d_model divisible by T), '
                              'ffn_only = per-token FFN only, '
                              'none = identity passthrough')
+    parser.add_argument('--query_mixer_type', type=str, default='rankmixer',
+                        choices=['rankmixer', 'self_attention'],
+                        help='Mixer used for decoded query tokens plus NS tokens. '
+                             'rankmixer = original RankMixerBlock; '
+                             'self_attention = small self-attention mixer over the same short token list')
     parser.add_argument('--use_rope', action='store_true', default=False,
                         help='Enable RoPE positional encoding in sequence attention')
     parser.add_argument('--rope_base', type=float, default=10000.0,
@@ -139,6 +144,14 @@ def parse_args() -> argparse.Namespace:
                         help='Add a coarse absolute day bucket embedding from timestamp')
     parser.add_argument('--use_global_seq_len_features', action='store_true', default=False,
                         help='Add per-domain sequence length features to the final representation')
+    parser.add_argument('--use_expert_head', action='store_true', default=False,
+                        help='Replace the final classifier with a 2-expert gated MLP head')
+    parser.add_argument('--use_dense_group_projector', action='store_true', default=False,
+                        help='Project schema-aware user_dense groups separately, '
+                             'then gate-merge them back into one dense NS token')
+    parser.add_argument('--use_missing_indicators', action='store_true', default=False,
+                        help='Add zero-init residual projections for user/item int '
+                             'and user dense missing indicators')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -287,6 +300,7 @@ def main() -> None:
         "seq_vocab_sizes": pcvr_dataset.seq_domain_vocab_sizes,
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
+        "user_dense_feature_specs": pcvr_dataset.user_dense_schema.entries,
         "d_model": args.d_model,
         "emb_dim": args.emb_dim,
         "num_queries": args.num_queries,
@@ -300,6 +314,7 @@ def main() -> None:
         "action_num": args.action_num,
         "num_time_buckets": NUM_TIME_BUCKETS if args.use_time_buckets else 0,
         "rank_mixer_mode": args.rank_mixer_mode,
+        "query_mixer_type": args.query_mixer_type,
         "use_rope": args.use_rope,
         "rope_base": args.rope_base,
         "emb_skip_threshold": args.emb_skip_threshold,
@@ -307,6 +322,9 @@ def main() -> None:
         "use_global_time_features": args.use_global_time_features,
         "use_global_day_bucket": args.use_global_day_bucket,
         "use_global_seq_len_features": args.use_global_seq_len_features,
+        "use_expert_head": args.use_expert_head,
+        "use_dense_group_projector": args.use_dense_group_projector,
+        "use_missing_indicators": args.use_missing_indicators,
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,

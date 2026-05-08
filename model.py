@@ -13,6 +13,9 @@ class ModelInput(NamedTuple):
     item_int_feats: torch.Tensor
     user_dense_feats: torch.Tensor
     item_dense_feats: torch.Tensor
+    user_int_missing_feats: Optional[torch.Tensor]
+    item_int_missing_feats: Optional[torch.Tensor]
+    user_dense_missing_feats: Optional[torch.Tensor]
     timestamp: torch.Tensor
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
@@ -411,6 +414,55 @@ class RankMixerBlock(nn.Module):
         Q_boost = Q + Q_e
         Q_boost = self.post_norm(Q_boost)
         return Q_boost
+
+
+class QuerySelfAttentionMixer(nn.Module):
+    """Self-attention replacement for RankMixerBlock on query + NS tokens.
+
+    This module is intentionally used only after per-domain sequence decoding,
+    where the token count is small (decoded query tokens + NS tokens). It does
+    not attend over the original long behavior sequences.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        hidden_mult: int = 4,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(d_model)
+        self.attn = RoPEMultiheadAttention(
+            d_model=d_model,
+            num_heads=num_heads,
+            dropout=dropout,
+            rope_on_q=False,
+        )
+        self.norm2 = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * hidden_mult),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * hidden_mult, d_model),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        residual = x
+        x_norm = self.norm1(x)
+        attn_out, _ = self.attn(
+            query=x_norm,
+            key=x_norm,
+            value=x_norm,
+        )
+        x = residual + attn_out
+
+        residual = x
+        x = self.norm2(x)
+        x = self.ffn(x)
+        x = residual + x
+        return x
 
 
 class MultiSeqQueryGenerator(nn.Module):
@@ -868,12 +920,14 @@ class MultiSeqHyFormerBlock(nn.Module):
         dropout: float = 0.0,
         top_k: int = 50,
         causal: bool = False,
-        rank_mixer_mode: str = 'full'
+        rank_mixer_mode: str = 'full',
+        query_mixer_type: str = 'rankmixer',
     ) -> None:
         super().__init__()
         self.num_sequences = num_sequences
         self.num_queries = num_queries
         self.num_ns = num_ns
+        self.query_mixer_type = query_mixer_type
 
         # Independent sequence encoder per sequence
         self.seq_encoders = nn.ModuleList([
@@ -900,15 +954,25 @@ class MultiSeqHyFormerBlock(nn.Module):
             for _ in range(num_sequences)
         ])
 
-        # RankMixer: input token count = Nq * S + Nns
+        # Query/NS mixer: input token count = Nq * S + Nns
         n_total = num_queries * num_sequences + num_ns
-        self.mixer = RankMixerBlock(
-            d_model=d_model,
-            n_total=n_total,
-            hidden_mult=hidden_mult,
-            dropout=dropout,
-            mode=rank_mixer_mode
-        )
+        if query_mixer_type == 'rankmixer':
+            self.mixer = RankMixerBlock(
+                d_model=d_model,
+                n_total=n_total,
+                hidden_mult=hidden_mult,
+                dropout=dropout,
+                mode=rank_mixer_mode
+            )
+        elif query_mixer_type == 'self_attention':
+            self.mixer = QuerySelfAttentionMixer(
+                d_model=d_model,
+                num_heads=num_heads,
+                hidden_mult=hidden_mult,
+                dropout=dropout,
+            )
+        else:
+            raise ValueError(f"Unknown query_mixer_type: {query_mixer_type}")
 
     def forward(
         self,
@@ -1190,6 +1254,162 @@ class RankMixerNSTokenizer(nn.Module):
         return torch.cat(tokens, dim=1)  # (B, num_ns_tokens, d_model)
 
 
+class DenseGroupProjector(nn.Module):
+    """Project heterogeneous dense feature groups before merging them.
+
+    The dataset provides all user dense columns as one concatenated vector. This
+    module recovers schema-aware slices, projects each group independently, and
+    returns one merged token so the outer NS token count stays unchanged.
+    """
+
+    def __init__(
+        self,
+        feature_specs: List[Tuple[int, int, int]],
+        total_dim: int,
+        d_model: int,
+    ) -> None:
+        super().__init__()
+        self.total_dim = total_dim
+        self.group_specs = self._build_user_dense_groups(feature_specs)
+
+        if not self.group_specs:
+            self.fallback_proj = nn.Sequential(
+                nn.Linear(total_dim, d_model),
+                nn.LayerNorm(d_model),
+            )
+            self.group_projs = nn.ModuleList()
+            self.group_gate = None
+            logging.warning(
+                "DenseGroupProjector received no valid dense groups; "
+                "falling back to a single dense projection.")
+            return
+
+        self.fallback_proj = None
+        self.group_projs = nn.ModuleList([
+            self._make_group_proj(sum(length for _, _, length in group), d_model)
+            for group in self.group_specs
+        ])
+        self.group_gate = nn.Linear(d_model, 1)
+        # Start as a uniform merge across dense groups; the gate can specialize
+        # after the group projectors learn useful representations.
+        nn.init.zeros_(self.group_gate.weight)
+        nn.init.zeros_(self.group_gate.bias)
+
+        group_desc = [
+            {
+                'fids': [fid for fid, _, _ in group],
+                'dim': sum(length for _, _, length in group),
+            }
+            for group in self.group_specs
+        ]
+        logging.info(f"DenseGroupProjector user_dense groups: {group_desc}")
+
+    @staticmethod
+    def _make_group_proj(group_dim: int, d_model: int) -> nn.Module:
+        layers: List[nn.Module] = []
+        if group_dim > 1:
+            layers.append(nn.LayerNorm(group_dim))
+        layers.extend([
+            nn.Linear(group_dim, d_model),
+            nn.LayerNorm(d_model),
+        ])
+        return nn.Sequential(*layers)
+
+    @staticmethod
+    def _build_user_dense_groups(
+        feature_specs: List[Tuple[int, int, int]]
+    ) -> List[List[Tuple[int, int, int]]]:
+        fid_to_spec = {fid: (fid, offset, length) for fid, offset, length in feature_specs}
+        group_fids = [
+            [61],
+            [87],
+            [62, 63, 64, 65, 66],
+            [89, 90, 91],
+        ]
+
+        groups: List[List[Tuple[int, int, int]]] = []
+        used = set()
+        for fids in group_fids:
+            group = []
+            for fid in fids:
+                spec = fid_to_spec.get(fid)
+                if spec is not None:
+                    group.append(spec)
+                    used.add(fid)
+            if group:
+                groups.append(group)
+
+        # Keep this safe for future schemas: unseen dense columns are not
+        # dropped; they become one additional group.
+        leftovers = [
+            (fid, offset, length)
+            for fid, offset, length in feature_specs
+            if fid not in used
+        ]
+        if leftovers:
+            groups.append(leftovers)
+
+        return groups
+
+    def forward(self, dense_feats: torch.Tensor) -> torch.Tensor:
+        if self.fallback_proj is not None:
+            return self.fallback_proj(dense_feats)
+
+        tokens = []
+        for group, proj in zip(self.group_specs, self.group_projs):
+            slices = [
+                dense_feats[:, offset:offset + length]
+                for _, offset, length in group
+            ]
+            group_x = torch.cat(slices, dim=-1)
+            tokens.append(F.silu(proj(group_x)))
+
+        group_tokens = torch.stack(tokens, dim=1)  # (B, G, D)
+        if group_tokens.shape[1] == 1:
+            return group_tokens[:, 0, :]
+
+        weights = torch.softmax(self.group_gate(group_tokens), dim=1)
+        return (group_tokens * weights).sum(dim=1)
+
+
+class TwoExpertPredictionHead(nn.Module):
+    """Small mixture-of-experts prediction head.
+
+    This replaces only the final classifier. The backbone still produces one
+    final representation ``x`` with shape ``[B, D]``. Two independent MLP
+    experts score the same representation, and a lightweight gate decides how
+    much to trust each expert for each sample.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        action_num: int,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.experts = nn.ModuleList([
+            nn.Sequential(
+                nn.Linear(d_model, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+                nn.Dropout(dropout),
+                nn.Linear(d_model, action_num),
+            )
+            for _ in range(2)
+        ])
+        self.gate = nn.Linear(d_model, 2)
+        # Start as a uniform mixture. Experts are still independently
+        # initialized, so they can specialize during training.
+        nn.init.zeros_(self.gate.weight)
+        nn.init.zeros_(self.gate.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        expert_logits = torch.stack([expert(x) for expert in self.experts], dim=1)
+        weights = torch.softmax(self.gate(x), dim=-1).unsqueeze(-1)
+        return (expert_logits * weights).sum(dim=1)
+
+
 class PCVRHyFormer(nn.Module):
     """PCVRHyFormer model for post-click conversion rate prediction.
 
@@ -1208,6 +1428,7 @@ class PCVRHyFormer(nn.Module):
         # NS grouping config (grouped by fid index)
         user_ns_groups: List[List[int]],
         item_ns_groups: List[List[int]],
+        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
         # Model hyperparameters
         d_model: int = 64,
         emb_dim: int = 64,
@@ -1222,6 +1443,7 @@ class PCVRHyFormer(nn.Module):
         action_num: int = 1,
         num_time_buckets: int = 65,
         rank_mixer_mode: str = 'full',
+        query_mixer_type: str = 'rankmixer',
         use_rope: bool = False,
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
@@ -1229,6 +1451,9 @@ class PCVRHyFormer(nn.Module):
         use_global_time_features: bool = False,
         use_global_day_bucket: bool = False,
         use_global_seq_len_features: bool = False,
+        use_expert_head: bool = False,
+        use_dense_group_projector: bool = False,
+        use_missing_indicators: bool = False,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1244,12 +1469,16 @@ class PCVRHyFormer(nn.Module):
         self.num_sequences = len(self.seq_domains)
         self.num_time_buckets = num_time_buckets
         self.rank_mixer_mode = rank_mixer_mode
+        self.query_mixer_type = query_mixer_type
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.use_global_time_features = use_global_time_features
         self.use_global_day_bucket = use_global_day_bucket
         self.use_global_seq_len_features = use_global_seq_len_features
+        self.use_expert_head = use_expert_head
+        self.use_dense_group_projector = use_dense_group_projector
+        self.use_missing_indicators = use_missing_indicators
         self.ns_tokenizer_type = ns_tokenizer_type
 
         # ================== NS Tokens Construction ==================
@@ -1305,10 +1534,17 @@ class PCVRHyFormer(nn.Module):
         # User dense feature projection (if available)
         self.has_user_dense = user_dense_dim > 0
         if self.has_user_dense:
-            self.user_dense_proj = nn.Sequential(
-                nn.Linear(user_dense_dim, d_model),
-                nn.LayerNorm(d_model),
-            )
+            if use_dense_group_projector and user_dense_feature_specs is not None:
+                self.user_dense_proj = DenseGroupProjector(
+                    feature_specs=user_dense_feature_specs,
+                    total_dim=user_dense_dim,
+                    d_model=d_model,
+                )
+            else:
+                self.user_dense_proj = nn.Sequential(
+                    nn.Linear(user_dense_dim, d_model),
+                    nn.LayerNorm(d_model),
+                )
 
         # Item dense feature projection (if available)
         self.has_item_dense = item_dense_dim > 0
@@ -1317,6 +1553,40 @@ class PCVRHyFormer(nn.Module):
                 nn.Linear(item_dense_dim, d_model),
                 nn.LayerNorm(d_model),
             )
+
+        self.user_int_missing_proj = None
+        self.item_int_missing_proj = None
+        self.user_dense_missing_proj = None
+        if use_missing_indicators:
+            user_int_missing_dim = len(user_int_feature_specs)
+            item_int_missing_dim = len(item_int_feature_specs)
+            user_dense_missing_dim = len(user_dense_feature_specs or [])
+            if user_int_missing_dim > 0:
+                self.user_int_missing_proj = nn.Sequential(
+                    nn.Linear(user_int_missing_dim, d_model),
+                    nn.LayerNorm(d_model),
+                    nn.SiLU(),
+                )
+                self.user_int_missing_scale = nn.Parameter(torch.tensor(0.0))
+            if item_int_missing_dim > 0:
+                self.item_int_missing_proj = nn.Sequential(
+                    nn.Linear(item_int_missing_dim, d_model),
+                    nn.LayerNorm(d_model),
+                    nn.SiLU(),
+                )
+                self.item_int_missing_scale = nn.Parameter(torch.tensor(0.0))
+            if user_dense_missing_dim > 0:
+                self.user_dense_missing_proj = nn.Sequential(
+                    nn.Linear(user_dense_missing_dim, d_model),
+                    nn.LayerNorm(d_model),
+                    nn.SiLU(),
+                )
+                self.user_dense_missing_scale = nn.Parameter(torch.tensor(0.0))
+            logging.info(
+                "Missing indicators enabled: "
+                f"user_int_dim={user_int_missing_dim}, "
+                f"item_int_dim={item_int_missing_dim}, "
+                f"user_dense_dim={user_dense_missing_dim}")
 
         # Total NS token count
         self.num_ns = (num_user_ns + (1 if self.has_user_dense else 0)
@@ -1408,6 +1678,7 @@ class PCVRHyFormer(nn.Module):
                 top_k=seq_top_k,
                 causal=seq_causal,
                 rank_mixer_mode=rank_mixer_mode,
+                query_mixer_type=query_mixer_type,
             )
             for _ in range(num_hyformer_blocks)
         ])
@@ -1443,14 +1714,19 @@ class PCVRHyFormer(nn.Module):
         # Dropout
         self.emb_dropout = nn.Dropout(dropout_rate)
 
-        # Classifier
-        self.clsfier = nn.Sequential(
-            nn.Linear(d_model, d_model),
-            nn.LayerNorm(d_model),
-            nn.SiLU(),
-            nn.Dropout(dropout_rate),
-            nn.Linear(d_model, action_num)
-        )
+        # Classifier. The expert head is a small controlled experiment on the
+        # final prediction layer only; it does not change the HyFormer
+        # backbone, sequence encoder, or RankMixer token mixing.
+        if use_expert_head:
+            self.clsfier = TwoExpertPredictionHead(d_model, action_num, dropout_rate)
+        else:
+            self.clsfier = nn.Sequential(
+                nn.Linear(d_model, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+                nn.Dropout(dropout_rate),
+                nn.Linear(d_model, action_num)
+            )
 
         # Initialize parameters
         self._init_params()
@@ -1697,22 +1973,66 @@ class PCVRHyFormer(nn.Module):
             len_feats.append(torch.log1p(lengths) / math.log1p(max_len))
         return output + self.global_seq_len_proj(torch.stack(len_feats, dim=-1))
 
-    def forward(self, inputs: ModelInput) -> torch.Tensor:
-        """Runs the forward pass of the PCVRHyFormer model."""
-        # 1. NS tokens: grouped projection
+    def _missing_residual(
+        self,
+        missing_feats: Optional[torch.Tensor],
+        proj: Optional[nn.Module],
+        scale_name: str,
+        reference: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        if not self.use_missing_indicators or proj is None or missing_feats is None:
+            return None
+        if missing_feats.numel() == 0:
+            return None
+        feats = missing_feats.to(device=reference.device, dtype=reference.dtype)
+        return getattr(self, scale_name) * proj(feats)
+
+    def _build_ns_tokens(self, inputs: ModelInput) -> torch.Tensor:
         user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
 
+        user_missing_vec = self._missing_residual(
+            inputs.user_int_missing_feats,
+            self.user_int_missing_proj,
+            'user_int_missing_scale',
+            user_ns,
+        )
+        if user_missing_vec is not None:
+            user_ns = user_ns + user_missing_vec.unsqueeze(1)
+
+        item_missing_vec = self._missing_residual(
+            inputs.item_int_missing_feats,
+            self.item_int_missing_proj,
+            'item_int_missing_scale',
+            item_ns,
+        )
+        if item_missing_vec is not None:
+            item_ns = item_ns + item_missing_vec.unsqueeze(1)
+
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
+            user_dense_vec = F.silu(self.user_dense_proj(inputs.user_dense_feats))
+            dense_missing_vec = self._missing_residual(
+                inputs.user_dense_missing_feats,
+                self.user_dense_missing_proj,
+                'user_dense_missing_scale',
+                user_dense_vec,
+            )
+            if dense_missing_vec is not None:
+                user_dense_vec = user_dense_vec + dense_missing_vec
+            user_dense_tok = user_dense_vec.unsqueeze(1)  # (B, 1, D)
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)  # (B, 1, D)
             ns_parts.append(item_dense_tok)
 
-        ns_tokens = torch.cat(ns_parts, dim=1)  # (B, num_ns, D)
+        return torch.cat(ns_parts, dim=1)  # (B, num_ns, D)
+
+    def forward(self, inputs: ModelInput) -> torch.Tensor:
+        """Runs the forward pass of the PCVRHyFormer model."""
+        # 1. NS tokens: grouped projection
+        ns_tokens = self._build_ns_tokens(inputs)
 
         # 2. Embed each sequence domain (dynamic)
         seq_tokens_list = []
@@ -1745,19 +2065,7 @@ class PCVRHyFormer(nn.Module):
     def predict(self, inputs: ModelInput) -> Tuple[torch.Tensor, torch.Tensor]:
         """Runs inference without dropout, returning both logits and embeddings."""
         # Reuses forward logic but without dropout
-        user_ns = self.user_ns_tokenizer(inputs.user_int_feats)
-        item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
-
-        ns_parts = [user_ns]
-        if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
-            ns_parts.append(user_dense_tok)
-        ns_parts.append(item_ns)
-        if self.has_item_dense:
-            item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)
-            ns_parts.append(item_dense_tok)
-
-        ns_tokens = torch.cat(ns_parts, dim=1)
+        ns_tokens = self._build_ns_tokens(inputs)
 
         seq_tokens_list = []
         seq_masks_list = []

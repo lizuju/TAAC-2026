@@ -12,6 +12,8 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --emb_skip_threshold 1000000 \
     --use_global_time_features \
     --use_global_seq_len_features \
+    --use_dense_group_projector \
+    --use_missing_indicators \
     --loss_type focal \
     --focal_alpha 0.25 \
     --focal_gamma 0.25 \
@@ -29,5 +31,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
 #     --ns_groups_json "${SCRIPT_DIR}/ns_groups.json" \
 #     --num_queries 1 \
 #     --emb_skip_threshold 1000000 \
+#    --use_expert_head \
+#    --query_mixer_type self_attention \
 #     --num_workers 8 \
 #     "$@"
