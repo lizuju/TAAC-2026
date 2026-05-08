@@ -142,8 +142,6 @@ def parse_args() -> argparse.Namespace:
                         help='Add cyclic global timestamp features to the final representation')
     parser.add_argument('--use_global_day_bucket', action='store_true', default=False,
                         help='Add a coarse absolute day bucket embedding from timestamp')
-    parser.add_argument('--use_global_seq_len_features', action='store_true', default=False,
-                        help='Add per-domain sequence length features to the final representation')
     parser.add_argument('--use_expert_head', action='store_true', default=False,
                         help='Replace the final classifier with a 2-expert gated MLP head')
     parser.add_argument('--use_dense_group_projector', action='store_true', default=False,
@@ -321,7 +319,6 @@ def main() -> None:
         "seq_id_threshold": args.seq_id_threshold,
         "use_global_time_features": args.use_global_time_features,
         "use_global_day_bucket": args.use_global_day_bucket,
-        "use_global_seq_len_features": args.use_global_seq_len_features,
         "use_expert_head": args.use_expert_head,
         "use_dense_group_projector": args.use_dense_group_projector,
         "use_missing_indicators": args.use_missing_indicators,

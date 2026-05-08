@@ -11,7 +11,6 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
     --use_global_time_features \
-    --use_global_seq_len_features \
     --use_dense_group_projector \
     --use_missing_indicators \
     --loss_type focal \

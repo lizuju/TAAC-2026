@@ -68,7 +68,6 @@ _FALLBACK_MODEL_CFG = {
     'seq_id_threshold': 10000,
     'use_global_time_features': False,
     'use_global_day_bucket': False,
-    'use_global_seq_len_features': False,
     'use_expert_head': False,
     'use_dense_group_projector': False,
     'use_missing_indicators': False,
