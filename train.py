@@ -56,6 +56,19 @@ def parse_args() -> argparse.Namespace:
                         help='Batch size for both training and validation')
     parser.add_argument('--lr', type=float, default=1e-4,
                         help='Learning rate for dense parameters (AdamW)')
+    parser.add_argument('--lr_schedule', type=str, default='constant',
+                        choices=['constant', 'warmup_cosine'],
+                        help='Learning-rate schedule. constant preserves the '
+                             'old fixed-lr behavior; warmup_cosine linearly '
+                             'warms up then cosine-decays the lr.')
+    parser.add_argument('--lr_warmup_epochs', type=float, default=0.0,
+                        help='Warmup length in epochs for warmup_cosine.')
+    parser.add_argument('--lr_decay_epochs', type=float, default=0.0,
+                        help='Cosine decay horizon in epochs. 0 means use '
+                             '--num_epochs.')
+    parser.add_argument('--min_lr_ratio', type=float, default=0.1,
+                        help='Final lr as a fraction of the base lr for '
+                             'warmup_cosine.')
     parser.add_argument('--num_epochs', type=int, default=999,
                         help='Maximum number of training epochs '
                              '(typically terminated earlier by early stopping)')
@@ -75,9 +88,17 @@ def parse_args() -> argparse.Namespace:
                         help='Shuffle buffer size, in units of batches. '
                              'Lower values reduce memory usage.')
     parser.add_argument('--train_ratio', type=float, default=1.0,
-                        help='Fraction of training Row Groups to use (takes the first N%)')
+                        help='Fraction of training Row Groups to use. '
+                             'file_order takes the first N%; time_order takes '
+                             'the latest N% before validation.')
     parser.add_argument('--valid_ratio', type=float, default=0.1,
                         help='Fraction of all Row Groups used for validation (takes the tail)')
+    parser.add_argument('--split_strategy', type=str, default='file_order',
+                        choices=['file_order', 'time_order'],
+                        help='Train/valid Row Group split strategy: '
+                             'file_order = existing file-order tail split; '
+                             'time_order = sort Row Groups by timestamp range '
+                             'and validate on the latest Row Groups')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
                         help='Run validation every N steps '
                              '(0 = only at the end of each epoch)')
@@ -262,6 +283,7 @@ def main() -> None:
         batch_size=args.batch_size,
         valid_ratio=args.valid_ratio,
         train_ratio=args.train_ratio,
+        split_strategy=args.split_strategy,
         num_workers=args.num_workers,
         buffer_batches=args.buffer_batches,
         seed=args.seed,
@@ -357,6 +379,10 @@ def main() -> None:
         train_loader=train_loader,
         valid_loader=valid_loader,
         lr=args.lr,
+        lr_schedule=args.lr_schedule,
+        lr_warmup_epochs=args.lr_warmup_epochs,
+        lr_decay_epochs=args.lr_decay_epochs,
+        min_lr_ratio=args.min_lr_ratio,
         num_epochs=args.num_epochs,
         device=args.device,
         save_dir=args.ckpt_dir,

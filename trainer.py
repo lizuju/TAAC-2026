@@ -8,6 +8,7 @@ import os
 import glob
 import shutil
 import logging
+import math
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -45,6 +46,10 @@ class PCVRHyFormerRankingTrainer:
         device: str,
         save_dir: str,
         early_stopping: EarlyStopping,
+        lr_schedule: str = 'constant',
+        lr_warmup_epochs: float = 0.0,
+        lr_decay_epochs: float = 0.0,
+        min_lr_ratio: float = 0.1,
         loss_type: str = 'bce',
         focal_alpha: float = 0.1,
         focal_gamma: float = 2.0,
@@ -93,6 +98,17 @@ class PCVRHyFormerRankingTrainer:
                 model.parameters(), lr=lr, betas=(0.9, 0.98)
             )
 
+        if lr_schedule not in ('constant', 'warmup_cosine'):
+            raise ValueError(
+                f"Unknown lr_schedule={lr_schedule!r}; expected "
+                "'constant' or 'warmup_cosine'.")
+        if lr_warmup_epochs < 0:
+            raise ValueError("lr_warmup_epochs must be non-negative")
+        if lr_decay_epochs < 0:
+            raise ValueError("lr_decay_epochs must be non-negative")
+        if not 0.0 <= min_lr_ratio <= 1.0:
+            raise ValueError("min_lr_ratio must be in [0, 1]")
+
         self.num_epochs: int = num_epochs
         self.device: str = device
         self.save_dir: str = save_dir
@@ -104,6 +120,15 @@ class PCVRHyFormerRankingTrainer:
         self.reinit_cardinality_threshold: int = reinit_cardinality_threshold
         self.sparse_lr: float = sparse_lr
         self.sparse_weight_decay: float = sparse_weight_decay
+        self.base_lr: float = lr
+        self.lr_schedule: str = lr_schedule
+        self.lr_warmup_epochs: float = lr_warmup_epochs
+        self.lr_decay_epochs: float = lr_decay_epochs
+        self.min_lr_ratio: float = min_lr_ratio
+        self.steps_per_epoch: int = max(1, len(self.train_loader))
+        self.warmup_steps: float = self.steps_per_epoch * lr_warmup_epochs
+        decay_epochs = lr_decay_epochs if lr_decay_epochs > 0 else num_epochs
+        self.decay_steps: float = max(1.0, self.steps_per_epoch * decay_epochs)
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
         self.train_config: Optional[Dict[str, Any]] = train_config
@@ -111,6 +136,37 @@ class PCVRHyFormerRankingTrainer:
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
                      f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
+        logging.info(
+            f"LR schedule={lr_schedule}, base_dense_lr={lr}, "
+            f"warmup_epochs={lr_warmup_epochs}, warmup_steps={self.warmup_steps:.1f}, "
+            f"decay_epochs={decay_epochs}, decay_steps={self.decay_steps:.1f}, "
+            f"min_lr_ratio={min_lr_ratio}, sparse_lr_fixed={sparse_lr}")
+
+    def _dense_lr_multiplier(self, step: int) -> float:
+        """Return the dense LR multiplier for a 1-based optimizer step."""
+        if self.lr_schedule == 'constant':
+            return 1.0
+
+        if self.warmup_steps > 0 and step <= self.warmup_steps:
+            return max(step / self.warmup_steps, 1e-8)
+
+        if self.decay_steps <= self.warmup_steps:
+            return self.min_lr_ratio
+
+        progress = (step - self.warmup_steps) / (self.decay_steps - self.warmup_steps)
+        progress = min(1.0, max(0.0, progress))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return self.min_lr_ratio + (1.0 - self.min_lr_ratio) * cosine
+
+    def _set_dense_lr(self, step: int) -> float:
+        """Update dense AdamW LR for this step and return the applied value."""
+        dense_lr = self.base_lr * self._dense_lr_multiplier(step)
+        for group in self.dense_optimizer.param_groups:
+            group['lr'] = dense_lr
+        return dense_lr
+
+    def _get_dense_lr(self) -> float:
+        return float(self.dense_optimizer.param_groups[0]['lr'])
 
     def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
         """Build a checkpoint sub-directory name such as
@@ -296,19 +352,28 @@ class PCVRHyFormerRankingTrainer:
         total_step = 0
 
         for epoch in range(1, self.num_epochs + 1):
+            logging.info(
+                f"Epoch {epoch} starting dense_lr={self._get_dense_lr():.8g}, "
+                f"sparse_lr={self.sparse_lr:.8g}")
             train_pbar = tqdm(enumerate(self.train_loader), total=len(self.train_loader),
                               dynamic_ncols=True)
             loss_sum = 0.0
 
             for step, batch in train_pbar:
+                next_step = total_step + 1
+                dense_lr = self._set_dense_lr(next_step)
                 loss = self._train_step(batch)
-                total_step += 1
+                total_step = next_step
                 loss_sum += loss
 
                 if self.writer:
                     self.writer.add_scalar('Loss/train', loss, total_step)
+                    self.writer.add_scalar('LR/dense', dense_lr, total_step)
 
-                train_pbar.set_postfix({"loss": f"{loss:.4f}"})
+                train_pbar.set_postfix({
+                    "loss": f"{loss:.4f}",
+                    "lr": f"{dense_lr:.2e}",
+                })
 
                 # Step-level validation (only when eval_every_n_steps > 0).
                 if self.eval_every_n_steps > 0 and total_step % self.eval_every_n_steps == 0:
@@ -329,7 +394,9 @@ class PCVRHyFormerRankingTrainer:
                         logging.info(f"Early stopping at step {total_step}")
                         return
 
-            logging.info(f"Epoch {epoch}, Average Loss: {loss_sum / len(self.train_loader)}")
+            logging.info(
+                f"Epoch {epoch}, Average Loss: {loss_sum / len(self.train_loader)}, "
+                f"dense_lr={self._get_dense_lr():.8g}, sparse_lr={self.sparse_lr:.8g}")
 
             val_auc, val_logloss = self.evaluate(epoch=epoch)
             self.model.train()

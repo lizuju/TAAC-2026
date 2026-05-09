@@ -151,6 +151,7 @@ class PCVRParquetDataset(IterableDataset):
         shuffle: bool = True,
         buffer_batches: int = 20,
         row_group_range: Optional[Tuple[int, int]] = None,
+        row_group_items: Optional[List[Tuple[str, int, int]]] = None,
         clip_vocab: bool = True,
         is_training: bool = True,
     ) -> None:
@@ -167,6 +168,9 @@ class PCVRParquetDataset(IterableDataset):
             buffer_batches: shuffle buffer size in units of batches.
             row_group_range: ``(start, end)`` slice of Row Groups; ``None`` to
                 use all Row Groups.
+            row_group_items: explicit ``(file_path, row_group_idx, num_rows)``
+                list. When provided, it takes precedence over
+                ``row_group_range`` and preserves the caller's ordering.
             clip_vocab: if True, clip out-of-bound ids to 0; if False, raise.
             is_training: if True, derive ``label`` from ``label_type == 2``;
                 if False, return an all-zeros label column.
@@ -193,15 +197,18 @@ class PCVRParquetDataset(IterableDataset):
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
 
         # Build the list of Row Groups.
-        self._rg_list = []
-        for f in self._parquet_files:
-            pf = pq.ParquetFile(f)
-            for i in range(pf.metadata.num_row_groups):
-                self._rg_list.append((f, i, pf.metadata.row_group(i).num_rows))
+        if row_group_items is not None:
+            self._rg_list = list(row_group_items)
+        else:
+            self._rg_list = []
+            for f in self._parquet_files:
+                pf = pq.ParquetFile(f)
+                for i in range(pf.metadata.num_row_groups):
+                    self._rg_list.append((f, i, pf.metadata.row_group(i).num_rows))
 
-        if row_group_range is not None:
-            start, end = row_group_range
-            self._rg_list = self._rg_list[start:end]
+            if row_group_range is not None:
+                start, end = row_group_range
+                self._rg_list = self._rg_list[start:end]
 
         self.num_rows = sum(r[2] for r in self._rg_list)
 
@@ -696,6 +703,7 @@ def get_pcvr_data(
     batch_size: int = 256,
     valid_ratio: float = 0.1,
     train_ratio: float = 1.0,
+    split_strategy: str = 'file_order',
     num_workers: int = 16,
     buffer_batches: int = 20,
     shuffle_train: bool = True,
@@ -706,8 +714,10 @@ def get_pcvr_data(
 ) -> Tuple[DataLoader, DataLoader, PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
 
-    The validation split is taken as the last ``valid_ratio`` fraction of Row
-    Groups (in the file order returned by ``glob``).
+    The default validation split is taken as the last ``valid_ratio`` fraction
+    of Row Groups in file order. With ``split_strategy='time_order'``, Row
+    Groups are first sorted by their sample-level timestamp range, so validation
+    uses the latest Row Groups and better approximates predicting future data.
 
     Returns:
         A tuple ``(train_loader, valid_loader, train_dataset)``. The third
@@ -716,30 +726,109 @@ def get_pcvr_data(
         the model.
     """
     random.seed(seed)
+    if split_strategy not in ('file_order', 'time_order'):
+        raise ValueError(
+            f"Unknown split_strategy={split_strategy!r}; "
+            "expected 'file_order' or 'time_order'.")
 
     import glob as _glob
     pq_files = sorted(_glob.glob(os.path.join(data_dir, '*.parquet')))
+    if not pq_files:
+        raise FileNotFoundError(f"No .parquet files in {data_dir}")
+    if split_strategy == 'time_order':
+        logging.info("split_strategy=time_order: scanning Row Group timestamp ranges")
 
     rg_info = []
+    rg_time_ranges: Dict[Tuple[str, int], Tuple[int, int]] = {}
     for f in pq_files:
         pf = pq.ParquetFile(f)
+        if split_strategy == 'time_order' and 'timestamp' not in pf.schema_arrow.names:
+            raise KeyError(
+                f"split_strategy='time_order' requires a sample-level "
+                f"'timestamp' column, but {f} does not contain it.")
         for i in range(pf.metadata.num_row_groups):
-            rg_info.append((f, i, pf.metadata.row_group(i).num_rows))
+            num_rows = pf.metadata.row_group(i).num_rows
+            rg_info.append((f, i, num_rows))
+            if split_strategy == 'time_order':
+                table = pf.read_row_group(i, columns=['timestamp'])
+                ts_col = table.column('timestamp').fill_null(0).combine_chunks()
+                ts = ts_col.to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+                if ts.size == 0:
+                    min_ts = 0
+                    max_ts = 0
+                else:
+                    min_ts = int(ts.min())
+                    max_ts = int(ts.max())
+                rg_time_ranges[(f, i)] = (min_ts, max_ts)
+
+    if split_strategy == 'time_order':
+        rg_info = sorted(
+            rg_info,
+            key=lambda r: (
+                rg_time_ranges[(r[0], r[1])][1],
+                rg_time_ranges[(r[0], r[1])][0],
+                r[0],
+                r[1],
+            ),
+        )
     total_rgs = len(rg_info)
 
     n_valid_rgs = max(1, int(total_rgs * valid_ratio))
-    n_train_rgs = total_rgs - n_valid_rgs
+    if split_strategy == 'file_order':
+        n_train_rgs = total_rgs - n_valid_rgs
+        if train_ratio < 1.0:
+            n_train_rgs = max(1, int(n_train_rgs * train_ratio))
+            logging.info(
+                f"train_ratio={train_ratio}: using {n_train_rgs} "
+                f"train Row Groups")
+        train_rg_items = rg_info[:n_train_rgs]
+        valid_rg_items = rg_info[n_train_rgs:]
+    else:
+        train_candidates = rg_info[:total_rgs - n_valid_rgs]
+        valid_rg_items = rg_info[total_rgs - n_valid_rgs:]
+        train_rg_items = train_candidates
+        if train_ratio < 1.0:
+            n_train_selected = max(1, int(len(train_candidates) * train_ratio))
+            # Use the most recent train candidates before the validation
+            # window, avoiding small-ratio experiments that train only on the
+            # oldest period.
+            train_rg_items = train_candidates[-n_train_selected:]
+            logging.info(
+                f"train_ratio={train_ratio}: using {len(train_rg_items)} "
+                f"train Row Groups")
 
-    # train_ratio: use only the first N% of the training Row Groups.
-    if train_ratio < 1.0:
-        n_train_rgs = max(1, int(n_train_rgs * train_ratio))
-        logging.info(f"train_ratio={train_ratio}: using {n_train_rgs} train Row Groups")
+    train_rows = sum(r[2] for r in train_rg_items)
+    valid_rows = sum(r[2] for r in valid_rg_items)
+    n_train_rgs = len(train_rg_items)
+    n_valid_rgs = len(valid_rg_items)
 
-    train_rows = sum(r[2] for r in rg_info[:n_train_rgs])
-    valid_rows = sum(r[2] for r in rg_info[n_train_rgs:])
+    def _format_rg_time_range(items: List[Tuple[str, int, int]]) -> str:
+        if split_strategy != 'time_order' or not items:
+            return "N/A"
+        mins = [rg_time_ranges[(f, i)][0] for f, i, _ in items]
+        maxs = [rg_time_ranges[(f, i)][1] for f, i, _ in items]
+        return f"[{min(mins)}, {max(maxs)}]"
 
-    logging.info(f"Row Group split: {n_train_rgs} train ({train_rows} rows), "
-                 f"{n_valid_rgs} valid ({valid_rows} rows)")
+    if split_strategy == 'time_order' and train_rg_items and valid_rg_items:
+        train_max_ts = max(rg_time_ranges[(f, i)][1] for f, i, _ in train_rg_items)
+        valid_min_ts = min(rg_time_ranges[(f, i)][0] for f, i, _ in valid_rg_items)
+        if valid_min_ts > train_max_ts:
+            time_split_msg = "strict_future=True"
+        else:
+            time_split_msg = (
+                f"strict_future=False (valid_min_ts={valid_min_ts} <= "
+                f"train_max_ts={train_max_ts}; Row Group time ranges overlap)"
+            )
+    else:
+        time_split_msg = "strict_future=N/A"
+
+    logging.info(
+        f"Row Group split strategy={split_strategy}: "
+        f"{n_train_rgs} train ({train_rows} rows), "
+        f"{n_valid_rgs} valid ({valid_rows} rows), "
+        f"train_ts={_format_rg_time_range(train_rg_items)}, "
+        f"valid_ts={_format_rg_time_range(valid_rg_items)}, "
+        f"{time_split_msg}")
 
     train_dataset = PCVRParquetDataset(
         parquet_path=data_dir,
@@ -748,7 +837,8 @@ def get_pcvr_data(
         seq_max_lens=seq_max_lens,
         shuffle=shuffle_train,
         buffer_batches=buffer_batches,
-        row_group_range=(0, n_train_rgs),
+        row_group_range=None if split_strategy == 'time_order' else (0, n_train_rgs),
+        row_group_items=train_rg_items if split_strategy == 'time_order' else None,
         clip_vocab=clip_vocab,
     )
 
@@ -770,7 +860,9 @@ def get_pcvr_data(
         seq_max_lens=seq_max_lens,
         shuffle=False,
         buffer_batches=0,
-        row_group_range=(n_train_rgs, total_rgs),
+        row_group_range=None if split_strategy == 'time_order' else (
+            n_train_rgs, total_rgs),
+        row_group_items=valid_rg_items if split_strategy == 'time_order' else None,
         clip_vocab=clip_vocab,
     )
     valid_loader = DataLoader(

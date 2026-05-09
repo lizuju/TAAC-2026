@@ -1254,6 +1254,47 @@ class RankMixerNSTokenizer(nn.Module):
         return torch.cat(tokens, dim=1)  # (B, num_ns_tokens, d_model)
 
 
+class PairEncoder(nn.Module):
+    """Encode (entity_id, dense_value) pairs using MLP-based feature crossing.
+
+    This module captures the joint representation of an entity ID and its
+    associated statistics/dense value, treating them as a semantic unit.
+
+    Args:
+        pair_dim: Input dimension (entity embedding dim + scaled dense dim).
+        d_model: Output dimension.
+        hidden_dim: Hidden dimension in the MLP. If None, defaults to d_model.
+    """
+
+    def __init__(
+        self,
+        pair_dim: int,
+        d_model: int,
+        hidden_dim: Optional[int] = None,
+    ) -> None:
+        super().__init__()
+        if hidden_dim is None:
+            hidden_dim = d_model
+
+        self.mlp = nn.Sequential(
+            nn.Linear(pair_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, d_model),
+        )
+        self.norm = nn.LayerNorm(d_model)
+
+    def forward(self, pair_vec: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            pair_vec: (B, pair_dim) - concatenated entity_emb and dense_value.
+
+        Returns:
+            (B, d_model) - pair representation.
+        """
+        x = self.mlp(pair_vec)  # (B, d_model)
+        return self.norm(x)
+
+
 class DenseGroupProjector(nn.Module):
     """Project heterogeneous dense feature groups before merging them.
 
@@ -1267,10 +1308,24 @@ class DenseGroupProjector(nn.Module):
         feature_specs: List[Tuple[int, int, int]],
         total_dim: int,
         d_model: int,
+        user_int_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
+        pair_encoder_type: str = "mlp",
+        pair_aggregation_type: str = "mean",
     ) -> None:
         super().__init__()
         self.total_dim = total_dim
+        self.d_model = d_model
+        self.pair_encoder_type = pair_encoder_type
+        self.pair_aggregation_type = pair_aggregation_type
+        
         self.group_specs = self._build_user_dense_groups(feature_specs)
+        
+        # Store int feature specs for future aligned feature handling
+        self.int_fid_to_spec = {}
+        if user_int_feature_specs is not None:
+            self.int_fid_to_spec = {
+                fid: (offset, length) for fid, offset, length in user_int_feature_specs
+            }
 
         if not self.group_specs:
             self.fallback_proj = nn.Sequential(
@@ -1351,12 +1406,26 @@ class DenseGroupProjector(nn.Module):
 
         return groups
 
-    def forward(self, dense_feats: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        dense_feats: torch.Tensor,
+        user_int_feats: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Forward pass of DenseGroupProjector.
+        
+        Args:
+            dense_feats: (B, total_dense_dim) - flattened dense features
+            user_int_feats: (B, total_int_dim) - flattened int features (optional, for pair encoding)
+        
+        Returns:
+            (B, d_model) - merged group representation
+        """
         if self.fallback_proj is not None:
             return self.fallback_proj(dense_feats)
 
         tokens = []
         for group, proj in zip(self.group_specs, self.group_projs):
+            # Collect dense slices for this group
             slices = [
                 dense_feats[:, offset:offset + length]
                 for _, offset, length in group
@@ -1537,6 +1606,9 @@ class PCVRHyFormer(nn.Module):
                     feature_specs=user_dense_feature_specs,
                     total_dim=user_dense_dim,
                     d_model=d_model,
+                    user_int_feature_specs=user_int_feature_specs,
+                    pair_encoder_type="mlp",
+                    pair_aggregation_type="mean",
                 )
             else:
                 self.user_dense_proj = nn.Sequential(
@@ -1986,7 +2058,11 @@ class PCVRHyFormer(nn.Module):
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_vec = F.silu(self.user_dense_proj(inputs.user_dense_feats))
+            # Pass user_int_feats to DenseGroupProjector if available (for aligned pair encoding)
+            if isinstance(self.user_dense_proj, DenseGroupProjector):
+                user_dense_vec = F.silu(self.user_dense_proj(inputs.user_dense_feats, inputs.user_int_feats))
+            else:
+                user_dense_vec = F.silu(self.user_dense_proj(inputs.user_dense_feats))
             dense_missing_vec = self._missing_residual(
                 inputs.user_dense_missing_feats,
                 self.user_dense_missing_proj,
