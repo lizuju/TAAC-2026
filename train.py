@@ -137,6 +137,10 @@ def parse_args() -> argparse.Namespace:
                         help='Add cyclic global timestamp features to the final representation')
     parser.add_argument('--use_global_day_bucket', action='store_true', default=False,
                         help='Add a coarse absolute day bucket embedding from timestamp')
+    parser.add_argument('--use_global_seq_len_features', action='store_true', default=False,
+                        help='Add per-domain sequence length features to the final representation')
+    parser.add_argument('--use_dense_group_projector', action='store_true', default=False,
+                        help='Project semantic user dense groups before merging to one dense token')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -282,6 +286,7 @@ def main() -> None:
         "item_int_feature_specs": item_int_feature_specs,
         "user_dense_dim": pcvr_dataset.user_dense_schema.total_dim,
         "item_dense_dim": pcvr_dataset.item_dense_schema.total_dim,
+        "user_dense_feature_specs": list(pcvr_dataset.user_dense_schema.entries),
         "seq_vocab_sizes": pcvr_dataset.seq_domain_vocab_sizes,
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
@@ -304,6 +309,8 @@ def main() -> None:
         "seq_id_threshold": args.seq_id_threshold,
         "use_global_time_features": args.use_global_time_features,
         "use_global_day_bucket": args.use_global_day_bucket,
+        "use_global_seq_len_features": args.use_global_seq_len_features,
+        "use_dense_group_projector": args.use_dense_group_projector,
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,

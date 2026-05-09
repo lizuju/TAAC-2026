@@ -1190,6 +1190,63 @@ class RankMixerNSTokenizer(nn.Module):
         return torch.cat(tokens, dim=1)  # (B, num_ns_tokens, d_model)
 
 
+class DenseGroupProjector(nn.Module):
+    GROUP_FIDS = (
+        (61,),
+        (87,),
+        (62, 63, 64, 65, 66),
+        (89, 90, 91),
+    )
+
+    def __init__(
+        self,
+        dense_feature_specs: List[Tuple[int, int, int]],
+        input_dim: int,
+        d_model: int,
+    ) -> None:
+        super().__init__()
+        spec_by_fid = {
+            fid: (offset, length)
+            for fid, offset, length in dense_feature_specs
+        }
+        self.groups = []
+        self.projectors = nn.ModuleList()
+        for group_fids in self.GROUP_FIDS:
+            entries = [
+                spec_by_fid[fid]
+                for fid in group_fids
+                if fid in spec_by_fid
+            ]
+            if not entries:
+                continue
+            self.groups.append(entries)
+            group_dim = sum(length for _, length in entries)
+            self.projectors.append(nn.Sequential(
+                nn.Linear(group_dim, d_model),
+                nn.LayerNorm(d_model),
+            ))
+        if not self.groups:
+            self.groups.append([(0, input_dim)])
+            self.projectors.append(nn.Sequential(
+                nn.Linear(input_dim, d_model),
+                nn.LayerNorm(d_model),
+            ))
+        self.gate = nn.Linear(d_model, 1)
+
+    def forward(self, dense_feats: torch.Tensor) -> torch.Tensor:
+        group_tokens = []
+        for entries, projector in zip(self.groups, self.projectors):
+            parts = [
+                dense_feats[:, offset:offset + length]
+                for offset, length in entries
+            ]
+            group_input = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+            group_tokens.append(projector(group_input))
+        stacked = torch.stack(group_tokens, dim=1)
+        weights = torch.softmax(self.gate(stacked), dim=1)
+        return (stacked * weights).sum(dim=1)
+
+
 class PCVRHyFormer(nn.Module):
     """PCVRHyFormer model for post-click conversion rate prediction.
 
@@ -1208,6 +1265,7 @@ class PCVRHyFormer(nn.Module):
         # NS grouping config (grouped by fid index)
         user_ns_groups: List[List[int]],
         item_ns_groups: List[List[int]],
+        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
         # Model hyperparameters
         d_model: int = 64,
         emb_dim: int = 64,
@@ -1228,6 +1286,8 @@ class PCVRHyFormer(nn.Module):
         seq_id_threshold: int = 10000,
         use_global_time_features: bool = False,
         use_global_day_bucket: bool = False,
+        use_global_seq_len_features: bool = False,
+        use_dense_group_projector: bool = False,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1248,6 +1308,8 @@ class PCVRHyFormer(nn.Module):
         self.seq_id_threshold = seq_id_threshold
         self.use_global_time_features = use_global_time_features
         self.use_global_day_bucket = use_global_day_bucket
+        self.use_global_seq_len_features = use_global_seq_len_features
+        self.use_dense_group_projector = use_dense_group_projector
         self.ns_tokenizer_type = ns_tokenizer_type
 
         # ================== NS Tokens Construction ==================
@@ -1303,10 +1365,17 @@ class PCVRHyFormer(nn.Module):
         # User dense feature projection (if available)
         self.has_user_dense = user_dense_dim > 0
         if self.has_user_dense:
-            self.user_dense_proj = nn.Sequential(
-                nn.Linear(user_dense_dim, d_model),
-                nn.LayerNorm(d_model),
-            )
+            if use_dense_group_projector:
+                self.user_dense_proj = DenseGroupProjector(
+                    user_dense_feature_specs or [],
+                    user_dense_dim,
+                    d_model,
+                )
+            else:
+                self.user_dense_proj = nn.Sequential(
+                    nn.Linear(user_dense_dim, d_model),
+                    nn.LayerNorm(d_model),
+                )
 
         # Item dense feature projection (if available)
         self.has_item_dense = item_dense_dim > 0
@@ -1431,6 +1500,12 @@ class PCVRHyFormer(nn.Module):
             )
         if use_global_day_bucket:
             self.global_day_embedding = nn.Embedding(512, d_model)
+        if use_global_seq_len_features:
+            self.global_seq_len_proj = nn.Sequential(
+                nn.Linear(self.num_sequences * 2, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+            )
 
         # Dropout
         self.emb_dropout = nn.Dropout(dropout_rate)
@@ -1672,6 +1747,23 @@ class PCVRHyFormer(nn.Module):
             output = output + self.global_day_embedding(torch.remainder(day_ids, 512))
         return output
 
+    def _add_global_seq_len_features(
+        self,
+        output: torch.Tensor,
+        seq_lens: dict,
+        seq_data: dict,
+    ) -> torch.Tensor:
+        if not self.use_global_seq_len_features:
+            return output
+
+        len_feats = []
+        for domain in self.seq_domains:
+            lengths = seq_lens[domain].to(device=output.device, dtype=torch.float32)
+            max_len = float(seq_data[domain].shape[2])
+            len_feats.append(lengths / max_len)
+            len_feats.append(torch.log1p(lengths) / math.log1p(max_len))
+        return output + self.global_seq_len_proj(torch.stack(len_feats, dim=-1))
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1711,6 +1803,7 @@ class PCVRHyFormer(nn.Module):
             apply_dropout=self.training
         )
         output = self._add_global_time_features(output, inputs.timestamp)
+        output = self._add_global_seq_len_features(output, inputs.seq_lens, inputs.seq_data)
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
@@ -1752,6 +1845,7 @@ class PCVRHyFormer(nn.Module):
             apply_dropout=False
         )
         output = self._add_global_time_features(output, inputs.timestamp)
+        output = self._add_global_seq_len_features(output, inputs.seq_lens, inputs.seq_data)
 
         logits = self.clsfier(output)
         return logits, output
