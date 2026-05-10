@@ -13,6 +13,9 @@ class ModelInput(NamedTuple):
     item_int_feats: torch.Tensor
     user_dense_feats: torch.Tensor
     item_dense_feats: torch.Tensor
+    user_int_missing_feats: torch.Tensor
+    item_int_missing_feats: torch.Tensor
+    user_dense_missing_feats: torch.Tensor
     timestamp: torch.Tensor
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
@@ -1288,6 +1291,7 @@ class PCVRHyFormer(nn.Module):
         use_global_day_bucket: bool = False,
         use_global_seq_len_features: bool = False,
         use_dense_group_projector: bool = False,
+        use_missing_indicators: bool = False,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1310,6 +1314,7 @@ class PCVRHyFormer(nn.Module):
         self.use_global_day_bucket = use_global_day_bucket
         self.use_global_seq_len_features = use_global_seq_len_features
         self.use_dense_group_projector = use_dense_group_projector
+        self.use_missing_indicators = use_missing_indicators
         self.ns_tokenizer_type = ns_tokenizer_type
 
         # ================== NS Tokens Construction ==================
@@ -1362,6 +1367,9 @@ class PCVRHyFormer(nn.Module):
         else:
             raise ValueError(f"Unknown ns_tokenizer_type: {ns_tokenizer_type}")
 
+        self.num_user_ns = num_user_ns
+        self.num_item_ns = num_item_ns
+
         # User dense feature projection (if available)
         self.has_user_dense = user_dense_dim > 0
         if self.has_user_dense:
@@ -1374,6 +1382,21 @@ class PCVRHyFormer(nn.Module):
             else:
                 self.user_dense_proj = nn.Sequential(
                     nn.Linear(user_dense_dim, d_model),
+                    nn.LayerNorm(d_model),
+                )
+
+        if use_missing_indicators:
+            self.user_int_missing_proj = nn.Sequential(
+                nn.Linear(len(user_int_feature_specs), num_user_ns * d_model),
+                nn.LayerNorm(num_user_ns * d_model),
+            )
+            self.item_int_missing_proj = nn.Sequential(
+                nn.Linear(len(item_int_feature_specs), num_item_ns * d_model),
+                nn.LayerNorm(num_item_ns * d_model),
+            )
+            if self.has_user_dense:
+                self.user_dense_missing_proj = nn.Sequential(
+                    nn.Linear(len(user_dense_feature_specs or []), d_model),
                     nn.LayerNorm(d_model),
                 )
 
@@ -1764,15 +1787,50 @@ class PCVRHyFormer(nn.Module):
             len_feats.append(torch.log1p(lengths) / math.log1p(max_len))
         return output + self.global_seq_len_proj(torch.stack(len_feats, dim=-1))
 
+    def _add_missing_indicator_tokens(
+        self,
+        inputs: ModelInput,
+        user_ns: torch.Tensor,
+        item_ns: torch.Tensor,
+        user_dense_tok: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        if not self.use_missing_indicators:
+            return user_ns, item_ns, user_dense_tok
+
+        B = user_ns.shape[0]
+        user_missing = inputs.user_int_missing_feats.to(device=user_ns.device, dtype=torch.float32)
+        user_ns = user_ns + F.silu(
+            self.user_int_missing_proj(user_missing)
+        ).view(B, self.num_user_ns, self.d_model)
+
+        item_missing = inputs.item_int_missing_feats.to(device=item_ns.device, dtype=torch.float32)
+        item_ns = item_ns + F.silu(
+            self.item_int_missing_proj(item_missing)
+        ).view(B, self.num_item_ns, self.d_model)
+
+        if user_dense_tok is not None:
+            dense_missing = inputs.user_dense_missing_feats.to(
+                device=user_dense_tok.device, dtype=torch.float32)
+            user_dense_tok = user_dense_tok + F.silu(
+                self.user_dense_missing_proj(dense_missing)
+            ).unsqueeze(1)
+
+        return user_ns, item_ns, user_dense_tok
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
         user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
 
-        ns_parts = [user_ns]
+        user_dense_tok = None
         if self.has_user_dense:
             user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
+        user_ns, item_ns, user_dense_tok = self._add_missing_indicator_tokens(
+            inputs, user_ns, item_ns, user_dense_tok)
+
+        ns_parts = [user_ns]
+        if user_dense_tok is not None:
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:
@@ -1815,9 +1873,14 @@ class PCVRHyFormer(nn.Module):
         user_ns = self.user_ns_tokenizer(inputs.user_int_feats)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
 
-        ns_parts = [user_ns]
+        user_dense_tok = None
         if self.has_user_dense:
             user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
+        user_ns, item_ns, user_dense_tok = self._add_missing_indicator_tokens(
+            inputs, user_ns, item_ns, user_dense_tok)
+
+        ns_parts = [user_ns]
+        if user_dense_tok is not None:
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:

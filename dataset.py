@@ -218,6 +218,9 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_user_int = np.zeros((B, self.user_int_schema.total_dim), dtype=np.int64)
         self._buf_item_int = np.zeros((B, self.item_int_schema.total_dim), dtype=np.int64)
         self._buf_user_dense = np.zeros((B, self.user_dense_schema.total_dim), dtype=np.float32)
+        self._buf_user_int_missing = np.zeros((B, len(self._user_int_cols)), dtype=np.float32)
+        self._buf_item_int_missing = np.zeros((B, len(self._item_int_cols)), dtype=np.float32)
+        self._buf_user_dense_missing = np.zeros((B, len(self._user_dense_cols)), dtype=np.float32)
         self._buf_seq = {}
         self._buf_seq_tb = {}
         self._buf_seq_lens = {}
@@ -502,6 +505,37 @@ class PCVRParquetDataset(IterableDataset):
 
         return padded
 
+    def _null_mask(self, arrow_col: "pa.Array", B: int) -> "npt.NDArray[np.bool_]":
+        if arrow_col.null_count == 0:
+            return np.zeros(B, dtype=bool)
+        return arrow_col.is_null().to_numpy(zero_copy_only=False).astype(bool)
+
+    def _varlen_int_missing_mask(
+        self,
+        arrow_col: "pa.ListArray",
+        B: int,
+    ) -> "npt.NDArray[np.bool_]":
+        offsets = arrow_col.offsets.to_numpy()
+        values = arrow_col.values.to_numpy()
+        missing = self._null_mask(arrow_col, B)
+        for i in range(B):
+            start, end = int(offsets[i]), int(offsets[i + 1])
+            if end <= start or not np.any(values[start:end] > 0):
+                missing[i] = True
+        return missing
+
+    def _varlen_float_missing_mask(
+        self,
+        arrow_col: "pa.ListArray",
+        B: int,
+    ) -> "npt.NDArray[np.bool_]":
+        offsets = arrow_col.offsets.to_numpy()
+        missing = self._null_mask(arrow_col, B)
+        for i in range(B):
+            if int(offsets[i + 1]) <= int(offsets[i]):
+                missing[i] = True
+        return missing
+
     def _convert_batch(self, batch: "pa.RecordBatch") -> Dict[str, Any]:
         """Convert an Arrow RecordBatch into a training-ready dict of tensors."""
         B = batch.num_rows
@@ -522,11 +556,14 @@ class PCVRParquetDataset(IterableDataset):
         # model's 1-slot Embedding (created for vs=0) is never indexed out of
         # range.
         user_int = self._buf_user_int[:B]
+        user_int_missing = self._buf_user_int_missing[:B]
         user_int[:] = 0
-        for ci, dim, offset, vs in self._user_int_plan:
+        user_int_missing[:] = 0
+        for feature_idx, (ci, dim, offset, vs) in enumerate(self._user_int_plan):
             col = batch.column(ci)
             if dim == 1:
                 arr = col.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
+                user_int_missing[:, feature_idx] = self._null_mask(col, B) | (arr <= 0)
                 arr[arr <= 0] = 0
                 if vs > 0:
                     self._record_oob('user_int', ci, arr, vs)
@@ -534,6 +571,7 @@ class PCVRParquetDataset(IterableDataset):
                     arr[:] = 0
                 user_int[:, offset] = arr
             else:
+                user_int_missing[:, feature_idx] = self._varlen_int_missing_mask(col, B)
                 padded, _ = self._pad_varlen_int_column(col, dim, B)
                 if vs > 0:
                     self._record_oob('user_int', ci, padded, vs)
@@ -543,11 +581,14 @@ class PCVRParquetDataset(IterableDataset):
 
         # ---- item_int ----
         item_int = self._buf_item_int[:B]
+        item_int_missing = self._buf_item_int_missing[:B]
         item_int[:] = 0
-        for ci, dim, offset, vs in self._item_int_plan:
+        item_int_missing[:] = 0
+        for feature_idx, (ci, dim, offset, vs) in enumerate(self._item_int_plan):
             col = batch.column(ci)
             if dim == 1:
                 arr = col.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
+                item_int_missing[:, feature_idx] = self._null_mask(col, B) | (arr <= 0)
                 arr[arr <= 0] = 0
                 if vs > 0:
                     self._record_oob('item_int', ci, arr, vs)
@@ -555,6 +596,7 @@ class PCVRParquetDataset(IterableDataset):
                     arr[:] = 0
                 item_int[:, offset] = arr
             else:
+                item_int_missing[:, feature_idx] = self._varlen_int_missing_mask(col, B)
                 padded, _ = self._pad_varlen_int_column(col, dim, B)
                 if vs > 0:
                     self._record_oob('item_int', ci, padded, vs)
@@ -564,9 +606,12 @@ class PCVRParquetDataset(IterableDataset):
 
         # ---- user_dense ----
         user_dense = self._buf_user_dense[:B]
+        user_dense_missing = self._buf_user_dense_missing[:B]
         user_dense[:] = 0
-        for ci, dim, offset in self._user_dense_plan:
+        user_dense_missing[:] = 0
+        for feature_idx, (ci, dim, offset) in enumerate(self._user_dense_plan):
             col = batch.column(ci)
+            user_dense_missing[:, feature_idx] = self._varlen_float_missing_mask(col, B)
             padded = self._pad_varlen_float_column(col, dim, B)
             user_dense[:, offset:offset + dim] = padded
 
@@ -575,6 +620,9 @@ class PCVRParquetDataset(IterableDataset):
             'user_dense_feats': torch.from_numpy(user_dense.copy()),
             'item_int_feats': torch.from_numpy(item_int.copy()),
             'item_dense_feats': torch.zeros(B, 0, dtype=torch.float32),
+            'user_int_missing_feats': torch.from_numpy(user_int_missing.copy()),
+            'item_int_missing_feats': torch.from_numpy(item_int_missing.copy()),
+            'user_dense_missing_feats': torch.from_numpy(user_dense_missing.copy()),
             'label': torch.from_numpy(labels),
             'timestamp': torch.from_numpy(timestamps),
             'user_id': user_ids,
