@@ -1,4 +1,6 @@
 #!/bin/bash
+set -e
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
 
@@ -12,12 +14,15 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --emb_skip_threshold 1000000 \
     --use_global_time_features \
     --use_dense_group_projector \
-    --use_missing_indicators \
     --loss_type focal \
     --focal_alpha 0.25 \
     --focal_gamma 0.25 \
     --num_workers 8 \
     "$@"
+
+echo "===== Seq truncation CDF analysis start ====="
+python3 -u "${SCRIPT_DIR}/seq_truncation_ablation_cdf.py" --max_batches 50
+echo "===== Seq truncation CDF analysis end ====="
 
 # ---- Alternative config: GroupNSTokenizer driven by ns_groups.json ----
 # Uses feature grouping from ns_groups.json (7 user groups + 4 item groups).

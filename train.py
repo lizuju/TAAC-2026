@@ -141,6 +141,8 @@ def parse_args() -> argparse.Namespace:
                         help='Add per-domain sequence length features to the final representation')
     parser.add_argument('--use_dense_group_projector', action='store_true', default=False,
                         help='Project semantic user dense groups before merging to one dense token')
+    parser.add_argument('--use_dense_stat_log1p', action='store_true', default=False,
+                        help='Apply log1p compression to positive user dense statistic features 62-66')
     parser.add_argument('--use_missing_indicators', action='store_true', default=False,
                         help='Add explicit missing-value indicator projections to existing tokens')
 
@@ -313,6 +315,7 @@ def main() -> None:
         "use_global_day_bucket": args.use_global_day_bucket,
         "use_global_seq_len_features": args.use_global_seq_len_features,
         "use_dense_group_projector": args.use_dense_group_projector,
+        "use_dense_stat_log1p": args.use_dense_stat_log1p,
         "use_missing_indicators": args.use_missing_indicators,
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,

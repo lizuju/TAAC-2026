@@ -1291,6 +1291,7 @@ class PCVRHyFormer(nn.Module):
         use_global_day_bucket: bool = False,
         use_global_seq_len_features: bool = False,
         use_dense_group_projector: bool = False,
+        use_dense_stat_log1p: bool = False,
         use_missing_indicators: bool = False,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
@@ -1314,8 +1315,14 @@ class PCVRHyFormer(nn.Module):
         self.use_global_day_bucket = use_global_day_bucket
         self.use_global_seq_len_features = use_global_seq_len_features
         self.use_dense_group_projector = use_dense_group_projector
+        self.use_dense_stat_log1p = use_dense_stat_log1p
         self.use_missing_indicators = use_missing_indicators
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.dense_stat_log1p_slices = [
+            (offset, length)
+            for fid, offset, length in (user_dense_feature_specs or [])
+            if fid in {62, 63, 64, 65, 66}
+        ]
 
         # ================== NS Tokens Construction ==================
 
@@ -1817,6 +1824,16 @@ class PCVRHyFormer(nn.Module):
 
         return user_ns, item_ns, user_dense_tok
 
+    def _transform_user_dense_feats(self, user_dense_feats: torch.Tensor) -> torch.Tensor:
+        if not self.use_dense_stat_log1p or not self.dense_stat_log1p_slices:
+            return user_dense_feats
+
+        transformed = user_dense_feats.clone()
+        for offset, length in self.dense_stat_log1p_slices:
+            values = transformed[:, offset:offset + length]
+            transformed[:, offset:offset + length] = torch.log1p(torch.clamp(values, min=0.0))
+        return transformed
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1825,7 +1842,8 @@ class PCVRHyFormer(nn.Module):
 
         user_dense_tok = None
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
+            user_dense_feats = self._transform_user_dense_feats(inputs.user_dense_feats)
+            user_dense_tok = F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)  # (B, 1, D)
         user_ns, item_ns, user_dense_tok = self._add_missing_indicator_tokens(
             inputs, user_ns, item_ns, user_dense_tok)
 
@@ -1875,7 +1893,8 @@ class PCVRHyFormer(nn.Module):
 
         user_dense_tok = None
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
+            user_dense_feats = self._transform_user_dense_feats(inputs.user_dense_feats)
+            user_dense_tok = F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)
         user_ns, item_ns, user_dense_tok = self._add_missing_indicator_tokens(
             inputs, user_ns, item_ns, user_dense_tok)
 

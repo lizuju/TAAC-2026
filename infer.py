@@ -69,6 +69,7 @@ _FALLBACK_MODEL_CFG = {
     'use_global_day_bucket': False,
     'use_global_seq_len_features': False,
     'use_dense_group_projector': False,
+    'use_dense_stat_log1p': False,
     'use_missing_indicators': False,
     'ns_tokenizer_type': 'rankmixer',
     'user_ns_tokens': 0,

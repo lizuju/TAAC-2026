@@ -1,1 +1,39 @@
+# Python cache / bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Test / type-check / notebook caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Local environments
+.venv/
+venv/
+env/
+
+# OS / editor files
 .DS_Store
+.idea/
+.vscode/
+
+# Logs and runtime outputs
+*.log
+log/
+logs/
+events/
+runs/
+
+# Training data and model artifacts
+ckpt/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.parquet
+
+# Temporary files
+*.tmp
+*.temp

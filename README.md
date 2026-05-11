@@ -14,9 +14,9 @@
 
 相对第一轮 best baseline `0.812437`，public AUC 提升 `+0.017371`。相对第十轮 best `0.825397`，第十五轮继续提升 `+0.004411`。
 
-第十六轮当前待测方向是在第十五轮基础上只增加 `--use_missing_indicators`，用于显式建模缺失值模式。该轮结果尚未产出，因此本文将第十五轮作为最高已验证分数，将第十六轮作为当前技术方案迭代。
+第十六轮在第十五轮基础上只增加 `--use_missing_indicators`，用于显式建模缺失值模式。该轮 public AUC 为 `0.822428`，低于第十五轮，因此不采用。第十七轮在第十五轮基础上只增加 `--use_dense_stat_log1p`，用于压缩 `user_dense_feats_62-66` 的大尺度统计值，public AUC 为 `0.829444`，也低于第十五轮，因此不采用。第十八轮是专门分析提交：训练第十五轮 best 后自动运行模型消融 CDF 工具，用本次 best checkpoint 评估序列截断长度。
 
-## 当前待测配置
+## 当前最高分配置
 
 当前 active 配置位于 `run.sh`：
 
@@ -30,7 +30,6 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --emb_skip_threshold 1000000 \
     --use_global_time_features \
     --use_dense_group_projector \
-    --use_missing_indicators \
     --loss_type focal \
     --focal_alpha 0.25 \
     --focal_gamma 0.25 \
@@ -38,7 +37,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     "$@"
 ```
 
-该配置在第十五轮 best 上只新增 `--use_missing_indicators`，不叠加已验证掉分的 `valid_ratio=0.05`、`user_ns_tokens=4/item_ns_tokens=3`、`lr=0.0002`、`reinit_cardinality_threshold=100000`、`use_global_day_bucket`、`use_global_seq_len_features` 等参数，也不改 focal、batch size、NS token 配比或 dense 分组结构。
+该配置是第十五轮 best，不叠加已验证掉分的 `valid_ratio=0.05`、`user_ns_tokens=4/item_ns_tokens=3`、`lr=0.0002`、`reinit_cardinality_threshold=100000`、`use_global_day_bucket`、`use_global_seq_len_features`、`use_missing_indicators`、`use_dense_stat_log1p` 等参数，也不改 focal、batch size、NS token 配比或 dense 分组结构。
 
 ## 模型结构
 
@@ -133,9 +132,35 @@ dense 89-91 -> 单独 projector
 
 这个改动不新增 RankMixer token，不改变 `d_model % T` 约束，只是在 dense token 内部补充分组归纳偏置，避免 embedding 类特征和大尺度统计类特征在同一个 Linear 中互相污染。
 
-### 4. 缺失值指示特征
+### 4. Dense 统计特征 log1p 尺度压缩（未采用）
 
-第十六轮当前待测方向是 `--use_missing_indicators`。这个改动来自官方 demo 的字段观察：多个 user/item int 字段和 user dense 字段缺失率较高，但原始 dataset 会把 `null`、`-1`、空列表和 padding 都压成 `0`，模型无法区分“字段真的缺失”和“字段存在但为空或未知”。
+第十七轮测试了 `--use_dense_stat_log1p`。这个改动继续沿第十五轮成功的 dense 特征方向优化，只处理 `user_dense_feats_62-66`。
+
+官方 demo 显示：
+
+- `user_dense_feats_61` 和 `user_dense_feats_87` 更像 embedding 类向量。
+- `user_dense_feats_89-91` 更像固定长度分数或 embedding。
+- `user_dense_feats_62-66` 是正数统计量，最大值可到千万级，和其他 dense 组尺度差异很大。
+
+第十五轮已经把 dense 分成语义组，但 `62-66` 组内部仍然是原始大尺度统计值直接进入 Linear。因此第十七轮只做一件事：
+
+```text
+user_dense_feats_62-66 -> clamp(min=0) -> log1p -> dense group projector
+```
+
+这个处理不新增 token，不改变 dense group projector 的结构，也不改变 RankMixer 的 `d_model % T` 约束。目标是降低极端统计值对 Linear 投影的主导，让模型更稳定地学习统计强度。
+
+实验结果：
+
+| 轮次 | 训练后 AUC | public AUC | 推理时间(s) | 结论 |
+| --- | ---: | ---: | ---: | --- |
+| 17 | `0.868440` | `0.829444` | `267.49` | 低于第十五轮 `0.829808`，不采用 |
+
+第十七轮推理速度比第十五轮快，但 public AUC 低 `0.000364`。当前目标仍以 public AUC 为主，因此最终提交配置不启用该开关。
+
+### 5. 缺失值指示特征（未采用）
+
+第十六轮测试了 `--use_missing_indicators`。这个改动来自官方 demo 的字段观察：多个 user/item int 字段和 user dense 字段缺失率较高，但原始 dataset 会把 `null`、`-1`、空列表和 padding 都压成 `0`，模型无法区分“字段真的缺失”和“字段存在但为空或未知”。
 
 本轮新增三组 0/1 指示：
 
@@ -153,7 +178,36 @@ item_int_missing_feats  -> projector -> 加到 item NS tokens
 user_dense_missing_feats -> projector -> 加到 user dense token
 ```
 
-这个设计继续保持 RankMixer token 数不变，不改变 `d_model % T` 约束。它的目标是补充冷启动、字段覆盖不足、匿名特征缺省等模式信息。第十六轮仍属于单变量实验，结果出来前不把它视为已验证提分点。
+这个设计继续保持 RankMixer token 数不变，不改变 `d_model % T` 约束。它的目标是补充冷启动、字段覆盖不足、匿名特征缺省等模式信息。
+
+实验结果：
+
+| 轮次 | 训练后 AUC | public AUC | 推理时间(s) | 结论 |
+| --- | ---: | ---: | ---: | --- |
+| 16 | `0.866466` | `0.822428` | `186.53` | 低于第十五轮 `0.829808`，不采用 |
+
+虽然第十六轮推理时间明显更快，但 public AUC 低于当前 best，说明这个缺失指示建模方式没有带来有效泛化收益。最终提交配置不启用该开关。
+
+### 6. 序列截断长度 CDF 分析（专门分析提交）
+
+第十八轮新增 `seq_truncation_ablation_cdf.py`，并由 `run.sh` 在训练结束后自动运行。它用于在不重新训练的前提下，用本次训练产出的 best checkpoint 对 `seq_max_lens` 做单 domain 消融。
+
+当前训练默认序列截断为：
+
+```text
+seq_a:256,seq_b:256,seq_c:512,seq_d:512
+```
+
+工具会在 validation tail 上评估每个 domain 的候选长度：
+
+| domain | 候选长度 |
+| --- | --- |
+| `seq_a` | `64,128,256,384,512` |
+| `seq_b` | `64,128,256,384,512` |
+| `seq_c` | `128,256,512,768,1024` |
+| `seq_d` | `128,256,512,768,1024` |
+
+每次只改一个 domain，其余 domain 保持 baseline。工具输出 valid AUC、logloss、delta，以及基于 logloss improvement 的 CDF，并只在存在 `auc_delta > 0` 的候选时推荐下一轮单变量 `--seq_max_lens` 配置。本轮自动分析使用 `--max_batches 50` 控制额外耗时，结果只作为下一轮决策依据。
 
 ## 主要实验记录
 
@@ -166,7 +220,9 @@ user_dense_missing_feats -> projector -> 加到 user dense token
 | 10 | `gamma=0.25` | `0.864323` | `0.825397` | `316.59` | 曾是 best |
 | 14 | `alpha=0.30,gamma=0.25` | `0.86485` | `0.824903` | `404.22` | 接近但低于第十轮 |
 | 15 | 增加 dense 分组 projector | `0.868160` | `0.829808` | `337.95` | 当前 best |
-| 16 | 增加缺失值指示特征 | 待测试 | 待测试 | 待测试 | 当前待测 |
+| 16 | 增加缺失值指示特征 | `0.866466` | `0.822428` | `186.53` | 低于第十五轮，不采用 |
+| 17 | 增加 dense 统计 log1p | `0.868440` | `0.829444` | `267.49` | 低于第十五轮，不采用 |
+| 18 | 训练后自动跑模型消融 CDF 分析 | 待分析 | 待测试 | 待测试 | 专门分析提交，不作为冲分配置 |
 
 已验证但不采用的方向：
 
@@ -176,6 +232,8 @@ user_dense_missing_feats -> projector -> 加到 user dense token
 - `--reinit_cardinality_threshold 100000`：public AUC 为 `0.797715`。
 - `--use_global_day_bucket`：public AUC 为 `0.808137`。
 - `--use_global_seq_len_features`：public AUC 为 `0.817616`，且推理变慢。
+- `--use_missing_indicators`：public AUC 为 `0.822428`，推理更快但分数明显低于第十五轮。
+- `--use_dense_stat_log1p`：public AUC 为 `0.829444`，推理更快但分数略低于第十五轮。
 
 ## 训练与推理入口
 
@@ -191,7 +249,13 @@ bash run.sh
 python3 infer.py
 ```
 
-推理脚本会从 checkpoint 目录中的 `train_config.json` 恢复模型结构参数，保证训练和评测阶段的模型结构一致。新增结构开关已同步到：
+序列截断 CDF 分析入口：
+
+```bash
+python3 seq_truncation_ablation_cdf.py --max_batches 50
+```
+
+训练平台提交时，`run.sh` 会在训练完成后自动执行该命令，并从 `TRAIN_CKPT_PATH` 查找最新 `*.best_model`。推理脚本会从 checkpoint 目录中的 `train_config.json` 恢复模型结构参数，保证训练和评测阶段的模型结构一致。已实现的结构开关同步到：
 
 - `dataset.py`
 - `train.py`
@@ -199,6 +263,7 @@ python3 infer.py
 - `infer.py`
 - `trainer.py`
 - `run.sh`
+- `seq_truncation_ablation_cdf.py`
 
 ## 总结
 
@@ -208,4 +273,4 @@ python3 infer.py
 2. 温和 focal loss 改善类别不均衡和难样本学习。
 3. dense 分组 projector 补上 user dense 内部语义分组，减少不同尺度特征混合建模造成的信息损失。
 
-第十六轮进一步尝试显式缺失值指示，目标是在不新增 token 的前提下补充字段缺失模式。当前最高已验证提交仍为第十五轮，public AUC `0.829808`，推理时间 `337.95s`。
+第十六轮进一步尝试显式缺失值指示，但 public AUC 降到 `0.822428`，因此不作为最终方案。第十七轮继续尝试 dense 统计值 log1p 压缩，public AUC 为 `0.829444`，略低于第十五轮。第十八轮是训练后自动分析提交，只用来选择下一轮 `seq_max_lens` 单变量实验。当前最高已验证提交仍为第十五轮，public AUC `0.829808`，推理时间 `337.95s`。
