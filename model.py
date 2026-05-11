@@ -1308,25 +1308,12 @@ class DenseGroupProjector(nn.Module):
         feature_specs: List[Tuple[int, int, int]],
         total_dim: int,
         d_model: int,
-        user_int_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
-        pair_encoder_type: str = "mlp",
-        pair_aggregation_type: str = "mean",
     ) -> None:
         super().__init__()
         self.total_dim = total_dim
         self.d_model = d_model
-        self.pair_encoder_type = pair_encoder_type
-        self.pair_aggregation_type = pair_aggregation_type
-        
-        self.group_specs = self._build_user_dense_groups(feature_specs)
-        
-        # Store int feature specs for future aligned feature handling
-        self.int_fid_to_spec = {}
-        if user_int_feature_specs is not None:
-            self.int_fid_to_spec = {
-                fid: (offset, length) for fid, offset, length in user_int_feature_specs
-            }
 
+        self.group_specs = self._build_user_dense_groups(feature_specs)
         if not self.group_specs:
             self.fallback_proj = nn.Sequential(
                 nn.Linear(total_dim, d_model),
@@ -1406,16 +1393,11 @@ class DenseGroupProjector(nn.Module):
 
         return groups
 
-    def forward(
-        self,
-        dense_feats: torch.Tensor,
-        user_int_feats: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    def forward(self, dense_feats: torch.Tensor) -> torch.Tensor:
         """Forward pass of DenseGroupProjector.
         
         Args:
             dense_feats: (B, total_dense_dim) - flattened dense features
-            user_int_feats: (B, total_int_dim) - flattened int features (optional, for pair encoding)
         
         Returns:
             (B, d_model) - merged group representation
@@ -1435,10 +1417,132 @@ class DenseGroupProjector(nn.Module):
 
         group_tokens = torch.stack(tokens, dim=1)  # (B, G, D)
         if group_tokens.shape[1] == 1:
-            return group_tokens[:, 0, :]
+            merged = group_tokens[:, 0, :]
+        else:
+            weights = torch.softmax(self.group_gate(group_tokens), dim=1)
+            merged = (group_tokens * weights).sum(dim=1)
 
-        weights = torch.softmax(self.group_gate(group_tokens), dim=1)
-        return (group_tokens * weights).sum(dim=1)
+        return merged
+
+
+class AlignedIntDenseProjector(nn.Module):
+    """Encode aligned user_int/user_dense pairs for fids 62-66.
+
+    Dense values are treated as non-negative per-id statistics/weights. Each
+    fid is pooled independently, then all fid vectors are concatenated and
+    projected to ``d_model``.
+    """
+
+    TARGET_FIDS = (62, 63, 64, 65, 66)
+
+    def __init__(
+        self,
+        user_int_feature_specs_with_fid: List[Tuple[int, int, int, int]],
+        user_dense_feature_specs: List[Tuple[int, int, int]],
+        emb_dim: int,
+        d_model: int,
+        emb_skip_threshold: int = 0,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        int_fid_to_spec = {
+            fid: (vocab_size, offset, length)
+            for fid, vocab_size, offset, length in user_int_feature_specs_with_fid
+        }
+        dense_fid_to_spec = {
+            fid: (offset, length)
+            for fid, offset, length in user_dense_feature_specs
+        }
+
+        self.aligned_fids: List[int] = []
+        self.int_specs: List[Tuple[int, int]] = []
+        self.dense_specs: List[Tuple[int, int]] = []
+        self.embs = nn.ModuleList()
+
+        for fid in self.TARGET_FIDS:
+            int_spec = int_fid_to_spec.get(fid)
+            dense_spec = dense_fid_to_spec.get(fid)
+            if int_spec is None or dense_spec is None:
+                logging.warning(
+                    f"AlignedIntDenseProjector skip fid={fid}: "
+                    "missing int or dense feature")
+                continue
+
+            vocab_size, int_offset, int_len = int_spec
+            dense_offset, dense_len = dense_spec
+            if int_len != dense_len:
+                logging.warning(
+                    f"AlignedIntDenseProjector skip fid={fid}: "
+                    f"int_len={int_len} != dense_len={dense_len}")
+                continue
+            if int(vocab_size) <= 0:
+                logging.warning(
+                    f"AlignedIntDenseProjector skip fid={fid}: "
+                    f"invalid vocab_size={vocab_size}")
+                continue
+            if emb_skip_threshold > 0 and int(vocab_size) > emb_skip_threshold:
+                logging.info(
+                    f"AlignedIntDenseProjector skip fid={fid}: "
+                    f"vocab_size={vocab_size} > emb_skip_threshold={emb_skip_threshold}")
+                continue
+
+            emb = nn.Embedding(int(vocab_size) + 1, emb_dim, padding_idx=0)
+            nn.init.xavier_normal_(emb.weight.data)
+            emb.weight.data[0, :] = 0
+            self.embs.append(emb)
+            self.aligned_fids.append(fid)
+            self.int_specs.append((int_offset, int_len))
+            self.dense_specs.append((dense_offset, dense_len))
+
+        self.num_aligned_fids = len(self.aligned_fids)
+        if self.num_aligned_fids > 0:
+            self.proj = nn.Sequential(
+                nn.Linear(self.num_aligned_fids * emb_dim, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+            )
+            logging.info(
+                f"AlignedIntDenseProjector enabled fids: {self.aligned_fids}")
+        else:
+            self.proj = None
+            logging.warning("AlignedIntDenseProjector found no usable aligned fids")
+
+    def forward(
+        self,
+        user_int_feats: torch.Tensor,
+        user_dense_feats: torch.Tensor,
+    ) -> torch.Tensor:
+        pooled_fids = []
+        for emb, (int_offset, length), (dense_offset, _) in zip(
+            self.embs, self.int_specs, self.dense_specs
+        ):
+            ids = user_int_feats[:, int_offset:int_offset + length].long()
+            stats = user_dense_feats[:, dense_offset:dense_offset + length]
+            stats = stats.to(device=ids.device, dtype=emb.weight.dtype)
+            stats = torch.nan_to_num(stats, nan=0.0, posinf=0.0, neginf=0.0)
+
+            valid = ids.ne(0)
+            dense_weights = torch.log1p(torch.clamp(stats, min=0.0))
+            dense_weights = dense_weights * valid.to(dtype=dense_weights.dtype)
+            dense_sum = dense_weights.sum(dim=1, keepdim=True)
+
+            valid_weights = valid.to(dtype=dense_weights.dtype)
+            valid_count = valid_weights.sum(dim=1, keepdim=True).clamp(min=1.0)
+            mean_weights = valid_weights / valid_count
+
+            norm_weights = torch.where(
+                dense_sum > 0,
+                dense_weights / dense_sum.clamp(min=1e-6),
+                mean_weights,
+            )
+            pooled = (emb(ids) * norm_weights.unsqueeze(-1)).sum(dim=1)
+            pooled_fids.append(pooled)
+
+        if not pooled_fids or self.proj is None:
+            return user_dense_feats.new_zeros(
+                user_dense_feats.shape[0], self.d_model, dtype=user_dense_feats.dtype)
+
+        return self.proj(torch.cat(pooled_fids, dim=-1))
 
 
 class TwoExpertPredictionHead(nn.Module):
@@ -1498,6 +1602,7 @@ class PCVRHyFormer(nn.Module):
         user_ns_groups: List[List[int]],
         item_ns_groups: List[List[int]],
         user_dense_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
+        user_int_feature_specs_with_fid: Optional[List[Tuple[int, int, int, int]]] = None,
         # Model hyperparameters
         d_model: int = 64,
         emb_dim: int = 64,
@@ -1522,6 +1627,7 @@ class PCVRHyFormer(nn.Module):
         use_expert_head: bool = False,
         use_dense_group_projector: bool = False,
         use_missing_indicators: bool = False,
+        use_aligned_int_dense: bool = False,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1546,6 +1652,7 @@ class PCVRHyFormer(nn.Module):
         self.use_expert_head = use_expert_head
         self.use_dense_group_projector = use_dense_group_projector
         self.use_missing_indicators = use_missing_indicators
+        self.use_aligned_int_dense = use_aligned_int_dense
         self.ns_tokenizer_type = ns_tokenizer_type
 
         # ================== NS Tokens Construction ==================
@@ -1606,15 +1713,31 @@ class PCVRHyFormer(nn.Module):
                     feature_specs=user_dense_feature_specs,
                     total_dim=user_dense_dim,
                     d_model=d_model,
-                    user_int_feature_specs=user_int_feature_specs,
-                    pair_encoder_type="mlp",
-                    pair_aggregation_type="mean",
                 )
             else:
                 self.user_dense_proj = nn.Sequential(
                     nn.Linear(user_dense_dim, d_model),
                     nn.LayerNorm(d_model),
                 )
+
+        self.aligned_int_dense_projector = None
+        self.aligned_int_dense_scale = None
+        if use_aligned_int_dense:
+            if user_int_feature_specs_with_fid is None or user_dense_feature_specs is None:
+                logging.warning(
+                    "use_aligned_int_dense=True but user int/dense feature "
+                    "specs are unavailable; disabling aligned branch.")
+            else:
+                aligned_projector = AlignedIntDenseProjector(
+                    user_int_feature_specs_with_fid=user_int_feature_specs_with_fid,
+                    user_dense_feature_specs=user_dense_feature_specs,
+                    emb_dim=emb_dim,
+                    d_model=d_model,
+                    emb_skip_threshold=emb_skip_threshold,
+                )
+                if aligned_projector.num_aligned_fids > 0:
+                    self.aligned_int_dense_projector = aligned_projector
+                    self.aligned_int_dense_scale = nn.Parameter(torch.tensor(0.0))
 
         # Item dense feature projection (if available)
         self.has_item_dense = item_dense_dim > 0
@@ -2038,6 +2161,17 @@ class PCVRHyFormer(nn.Module):
         user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
 
+        if (
+            self.use_aligned_int_dense
+            and self.aligned_int_dense_projector is not None
+            and self.aligned_int_dense_scale is not None
+        ):
+            aligned_vec = self.aligned_int_dense_projector(
+                inputs.user_int_feats,
+                inputs.user_dense_feats,
+            )
+            user_ns = user_ns + self.aligned_int_dense_scale * aligned_vec.unsqueeze(1)
+
         user_missing_vec = self._missing_residual(
             inputs.user_int_missing_feats,
             self.user_int_missing_proj,
@@ -2058,11 +2192,7 @@ class PCVRHyFormer(nn.Module):
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            # Pass user_int_feats to DenseGroupProjector if available (for aligned pair encoding)
-            if isinstance(self.user_dense_proj, DenseGroupProjector):
-                user_dense_vec = F.silu(self.user_dense_proj(inputs.user_dense_feats, inputs.user_int_feats))
-            else:
-                user_dense_vec = F.silu(self.user_dense_proj(inputs.user_dense_feats))
+            user_dense_vec = F.silu(self.user_dense_proj(inputs.user_dense_feats))
             dense_missing_vec = self._missing_residual(
                 inputs.user_dense_missing_feats,
                 self.user_dense_missing_proj,

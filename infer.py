@@ -71,6 +71,7 @@ _FALLBACK_MODEL_CFG = {
     'use_expert_head': False,
     'use_dense_group_projector': False,
     'use_missing_indicators': False,
+    'use_aligned_int_dense': False,
     'ns_tokenizer_type': 'rankmixer',
     'user_ns_tokens': 0,
     'item_ns_tokens': 0,
@@ -97,6 +98,20 @@ def build_feature_specs(
     for fid, offset, length in schema.entries:
         vs = max(per_position_vocab_sizes[offset:offset + length])
         specs.append((vs, offset, length))
+    return specs
+
+
+def build_feature_specs_with_fid(
+    schema: FeatureSchema,
+    per_position_vocab_sizes: List[int],
+) -> List[Tuple[int, int, int, int]]:
+    """Build ``[(fid, vocab_size, offset, length), ...]`` for model pieces
+    that need the original feature id alongside vocab and tensor offsets.
+    """
+    specs: List[Tuple[int, int, int, int]] = []
+    for fid, offset, length in schema.entries:
+        vs = max(per_position_vocab_sizes[offset:offset + length])
+        specs.append((fid, vs, offset, length))
     return specs
 
 
@@ -223,6 +238,8 @@ def build_model(
     # Feature specs.
     user_int_feature_specs = build_feature_specs(
         dataset.user_int_schema, dataset.user_int_vocab_sizes)
+    user_int_feature_specs_with_fid = build_feature_specs_with_fid(
+        dataset.user_int_schema, dataset.user_int_vocab_sizes)
     item_int_feature_specs = build_feature_specs(
         dataset.item_int_schema, dataset.item_int_vocab_sizes)
 
@@ -236,6 +253,7 @@ def build_model(
         user_ns_groups=user_ns_groups,
         item_ns_groups=item_ns_groups,
         user_dense_feature_specs=dataset.user_dense_schema.entries,
+        user_int_feature_specs_with_fid=user_int_feature_specs_with_fid,
         **model_cfg,
     ).to(device)
 

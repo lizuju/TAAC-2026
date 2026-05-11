@@ -38,6 +38,20 @@ def build_feature_specs(
     return specs
 
 
+def build_feature_specs_with_fid(
+    schema: FeatureSchema,
+    per_position_vocab_sizes: List[int],
+) -> List[Tuple[int, int, int, int]]:
+    """Build ``[(fid, vocab_size, offset, length), ...]`` for modules that
+    need to align dense columns back to their original integer feature ids.
+    """
+    specs: List[Tuple[int, int, int, int]] = []
+    for fid, offset, length in schema.entries:
+        vs = max(per_position_vocab_sizes[offset:offset + length])
+        specs.append((fid, vs, offset, length))
+    return specs
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="PCVRHyFormer Training")
 
@@ -171,6 +185,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--use_missing_indicators', action='store_true', default=False,
                         help='Add zero-init residual projections for user/item int '
                              'and user dense missing indicators')
+    parser.add_argument('--use_aligned_int_dense', action='store_true', default=False,
+                        help='Add zero-init residual weighted pooling for aligned '
+                             'user_int/user_dense fids 62-66 into user NS tokens')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -309,6 +326,8 @@ def main() -> None:
     # ---- Build model ----
     user_int_feature_specs = build_feature_specs(
         pcvr_dataset.user_int_schema, pcvr_dataset.user_int_vocab_sizes)
+    user_int_feature_specs_with_fid = build_feature_specs_with_fid(
+        pcvr_dataset.user_int_schema, pcvr_dataset.user_int_vocab_sizes)
     item_int_feature_specs = build_feature_specs(
         pcvr_dataset.item_int_schema, pcvr_dataset.item_int_vocab_sizes)
 
@@ -321,6 +340,7 @@ def main() -> None:
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
         "user_dense_feature_specs": pcvr_dataset.user_dense_schema.entries,
+        "user_int_feature_specs_with_fid": user_int_feature_specs_with_fid,
         "d_model": args.d_model,
         "emb_dim": args.emb_dim,
         "num_queries": args.num_queries,
@@ -344,6 +364,7 @@ def main() -> None:
         "use_expert_head": args.use_expert_head,
         "use_dense_group_projector": args.use_dense_group_projector,
         "use_missing_indicators": args.use_missing_indicators,
+        "use_aligned_int_dense": args.use_aligned_int_dense,
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,

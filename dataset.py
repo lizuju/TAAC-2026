@@ -16,6 +16,7 @@ import logging
 import random
 import json
 import gc
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pyarrow as pa
@@ -740,6 +741,7 @@ def get_pcvr_data(
 
     rg_info = []
     rg_time_ranges: Dict[Tuple[str, int], Tuple[int, int]] = {}
+    rg_time_summaries: Dict[Tuple[str, int], Tuple[int, int, int, int, int]] = {}
     for f in pq_files:
         pf = pq.ParquetFile(f)
         if split_strategy == 'time_order' and 'timestamp' not in pf.schema_arrow.names:
@@ -755,11 +757,19 @@ def get_pcvr_data(
                 ts = ts_col.to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
                 if ts.size == 0:
                     min_ts = 0
+                    q25_ts = 0
+                    median_ts = 0
+                    q75_ts = 0
                     max_ts = 0
                 else:
                     min_ts = int(ts.min())
+                    q25_ts, median_ts, q75_ts = [
+                        int(v) for v in np.quantile(ts, [0.25, 0.5, 0.75])
+                    ]
                     max_ts = int(ts.max())
                 rg_time_ranges[(f, i)] = (min_ts, max_ts)
+                rg_time_summaries[(f, i)] = (
+                    min_ts, q25_ts, median_ts, q75_ts, max_ts)
 
     if split_strategy == 'time_order':
         rg_info = sorted(
@@ -809,6 +819,74 @@ def get_pcvr_data(
         maxs = [rg_time_ranges[(f, i)][1] for f, i, _ in items]
         return f"[{min(mins)}, {max(maxs)}]"
 
+    def _format_ts(ts: int) -> str:
+        if ts <= 0:
+            return str(ts)
+        utc_dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        cst_dt = utc_dt + timedelta(hours=8)
+        return f"{ts} (UTC+8 {cst_dt:%Y-%m-%d %H:%M:%S})"
+
+    def _weighted_quantile(
+        values: List[int],
+        weights: List[int],
+        quantile: float,
+    ) -> int:
+        if not values:
+            return 0
+        order = np.argsort(np.asarray(values, dtype=np.int64))
+        sorted_values = np.asarray(values, dtype=np.int64)[order]
+        sorted_weights = np.asarray(weights, dtype=np.float64)[order]
+        cutoff = quantile * sorted_weights.sum()
+        idx = int(np.searchsorted(np.cumsum(sorted_weights), cutoff, side='left'))
+        idx = min(max(idx, 0), len(sorted_values) - 1)
+        return int(sorted_values[idx])
+
+    def _format_day_hist(items: List[Tuple[str, int, int]], max_days: int = 8) -> str:
+        if split_strategy != 'time_order' or not items:
+            return "N/A"
+        day_rows: Dict[str, int] = {}
+        for f, i, num_rows in items:
+            median_ts = rg_time_summaries[(f, i)][2]
+            if median_ts <= 0:
+                day = "unknown"
+            else:
+                day = datetime.fromtimestamp(
+                    median_ts, tz=timezone.utc
+                ).strftime("%Y-%m-%d")
+            day_rows[day] = day_rows.get(day, 0) + int(num_rows)
+        ordered = sorted(day_rows.items(), key=lambda kv: kv[0])
+        if len(ordered) > max_days:
+            head = ordered[:max_days // 2]
+            tail = ordered[-(max_days - len(head)):]
+            ordered = head + [("...", 0)] + tail
+        return ", ".join(
+            f"{day}:{rows}" if day != "..." else "..."
+            for day, rows in ordered
+        )
+
+    def _log_time_distribution(
+        name: str,
+        items: List[Tuple[str, int, int]],
+    ) -> None:
+        if split_strategy != 'time_order' or not items:
+            return
+        weights = [num_rows for _, _, num_rows in items]
+        min_values = [rg_time_summaries[(f, i)][0] for f, i, _ in items]
+        p25_values = [rg_time_summaries[(f, i)][1] for f, i, _ in items]
+        p50_values = [rg_time_summaries[(f, i)][2] for f, i, _ in items]
+        p75_values = [rg_time_summaries[(f, i)][3] for f, i, _ in items]
+        max_values = [rg_time_summaries[(f, i)][4] for f, i, _ in items]
+        logging.info(
+            f"{name} timestamp distribution by Row Group samples: "
+            f"min={_format_ts(min(min_values))}, "
+            f"q25~={_format_ts(_weighted_quantile(p25_values, weights, 0.25))}, "
+            f"median~={_format_ts(_weighted_quantile(p50_values, weights, 0.50))}, "
+            f"q75~={_format_ts(_weighted_quantile(p75_values, weights, 0.75))}, "
+            f"max={_format_ts(max(max_values))}")
+        logging.info(
+            f"{name} approximate rows by median timestamp day (UTC): "
+            f"{_format_day_hist(items)}")
+
     if split_strategy == 'time_order' and train_rg_items and valid_rg_items:
         train_max_ts = max(rg_time_ranges[(f, i)][1] for f, i, _ in train_rg_items)
         valid_min_ts = min(rg_time_ranges[(f, i)][0] for f, i, _ in valid_rg_items)
@@ -829,6 +907,9 @@ def get_pcvr_data(
         f"train_ts={_format_rg_time_range(train_rg_items)}, "
         f"valid_ts={_format_rg_time_range(valid_rg_items)}, "
         f"{time_split_msg}")
+
+    _log_time_distribution("train", train_rg_items)
+    _log_time_distribution("valid", valid_rg_items)
 
     train_dataset = PCVRParquetDataset(
         parquet_path=data_dir,

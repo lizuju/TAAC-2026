@@ -18,6 +18,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --use_global_time_features \
     --use_dense_group_projector \
     --use_missing_indicators \
+    --use_aligned_int_dense \
     --loss_type focal \
     --focal_alpha 0.25 \
     --focal_gamma 0.25 \
