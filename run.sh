@@ -12,6 +12,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --num_queries 2 \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
+    --seq_max_lens seq_a:256,seq_b:256,seq_c:256,seq_d:512 \
     --use_global_time_features \
     --use_dense_group_projector \
     --loss_type focal \
@@ -19,10 +20,6 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --focal_gamma 0.25 \
     --num_workers 8 \
     "$@"
-
-echo "===== Seq truncation CDF analysis start ====="
-python3 -u "${SCRIPT_DIR}/seq_truncation_ablation_cdf.py" --max_batches 50
-echo "===== Seq truncation CDF analysis end ====="
 
 # ---- Alternative config: GroupNSTokenizer driven by ns_groups.json ----
 # Uses feature grouping from ns_groups.json (7 user groups + 4 item groups).

@@ -4,19 +4,19 @@
 
 本项目面向 Tencent UNI-REC Challenge 的广告推荐排序任务，目标是在匿名化用户行为序列、用户特征和 item 特征上预测目标转化行为。当前方案以 `PCVRHyFormer` 为主体模型，统一建模多域行为序列和非序列多字段特征，并通过逐轮单变量实验优化 public AUC。
 
-最高已验证提交为第十五轮：
+最高已验证提交为第十八轮：
 
 | 指标 | 数值 |
 | --- | ---: |
-| 训练后 AUC | `0.868160` |
-| 推理后 public AUC | `0.829808` |
-| 推理时间 | `337.95s` |
+| 训练后 AUC | `0.86788` |
+| 推理后 public AUC | `0.830596` |
+| 推理时间 | `205.4s` |
 
-相对第一轮 best baseline `0.812437`，public AUC 提升 `+0.017371`。相对第十轮 best `0.825397`，第十五轮继续提升 `+0.004411`。
+相对第一轮 best baseline `0.812437`，public AUC 提升 `+0.018159`。相对第十五轮 best `0.829808`，第十八轮继续提升 `+0.000788`。
 
-第十六轮在第十五轮基础上只增加 `--use_missing_indicators`，用于显式建模缺失值模式。该轮 public AUC 为 `0.822428`，低于第十五轮，因此不采用。第十七轮在第十五轮基础上只增加 `--use_dense_stat_log1p`，用于压缩 `user_dense_feats_62-66` 的大尺度统计值，public AUC 为 `0.829444`，也低于第十五轮，因此不采用。第十八轮是专门分析提交：训练第十五轮 best 后自动运行模型消融 CDF 工具，用本次 best checkpoint 评估序列截断长度。
+第十六轮在第十五轮基础上只增加 `--use_missing_indicators`，用于显式建模缺失值模式。该轮 public AUC 为 `0.822428`，低于第十五轮，因此不采用。第十七轮在第十五轮基础上只增加 `--use_dense_stat_log1p`，用于压缩 `user_dense_feats_62-66` 的大尺度统计值，public AUC 为 `0.829444`，也低于第十五轮，因此不采用。第十八轮是专门分析提交：训练第十五轮 best 后自动运行模型消融 CDF 工具，同时本次提交 public AUC 达到新的 best。CDF 工具推荐下一轮只把 `seq_c` 截断长度从 `512` 改为 `256`。
 
-## 当前最高分配置
+## 当前待测配置
 
 当前 active 配置位于 `run.sh`：
 
@@ -28,6 +28,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --num_queries 2 \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
+    --seq_max_lens seq_a:256,seq_b:256,seq_c:256,seq_d:512 \
     --use_global_time_features \
     --use_dense_group_projector \
     --loss_type focal \
@@ -37,7 +38,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     "$@"
 ```
 
-该配置是第十五轮 best，不叠加已验证掉分的 `valid_ratio=0.05`、`user_ns_tokens=4/item_ns_tokens=3`、`lr=0.0002`、`reinit_cardinality_threshold=100000`、`use_global_day_bucket`、`use_global_seq_len_features`、`use_missing_indicators`、`use_dense_stat_log1p` 等参数，也不改 focal、batch size、NS token 配比或 dense 分组结构。
+该配置是第十九轮待测配置，只在第十八轮 best 基础上增加 CDF 推荐的 `seq_c:256`。已验证最高分第十八轮仍使用默认 `seq_a:256,seq_b:256,seq_c:512,seq_d:512`。本轮不叠加已验证掉分的 `valid_ratio=0.05`、`user_ns_tokens=4/item_ns_tokens=3`、`lr=0.0002`、`reinit_cardinality_threshold=100000`、`use_global_day_bucket`、`use_global_seq_len_features`、`use_missing_indicators`、`use_dense_stat_log1p` 等参数，也不改 focal、batch size、NS token 配比或 dense 分组结构。
 
 ## 模型结构
 
@@ -103,7 +104,7 @@ cos(week_phase)
 
 ### 3. User Dense 分组建模
 
-第十五轮加入 `--use_dense_group_projector` 后，public AUC 从第十轮 `0.825397` 提升到 `0.829808`，是当前最高分。
+第十五轮加入 `--use_dense_group_projector` 后，public AUC 从第十轮 `0.825397` 提升到 `0.829808`，曾是阶段最高分，并成为后续实验的核心基线。
 
 原始做法是把所有 `user_dense_feats` 拼成一个大向量后直接投影：
 
@@ -207,7 +208,18 @@ seq_a:256,seq_b:256,seq_c:512,seq_d:512
 | `seq_c` | `128,256,512,768,1024` |
 | `seq_d` | `128,256,512,768,1024` |
 
-每次只改一个 domain，其余 domain 保持 baseline。工具输出 valid AUC、logloss、delta，以及基于 logloss improvement 的 CDF，并只在存在 `auc_delta > 0` 的候选时推荐下一轮单变量 `--seq_max_lens` 配置。本轮自动分析使用 `--max_batches 50` 控制额外耗时，结果只作为下一轮决策依据。
+每次只改一个 domain，其余 domain 保持 baseline。工具输出 valid AUC、logloss、delta，以及基于 logloss improvement 的 CDF，并只在存在 `auc_delta > 0` 的候选时推荐下一轮单变量 `--seq_max_lens` 配置。本轮自动分析使用 `--max_batches 50` 控制额外耗时。
+
+第十八轮分析结果：
+
+```text
+baseline valid_auc=0.869451 valid_logloss=0.241549 rows=11759
+Recommendation: Change only seq_c to 256
+Next run.sh candidate:
+--seq_max_lens seq_a:256,seq_b:256,seq_c:256,seq_d:512 \
+```
+
+第十八轮提交本身 public AUC 为 `0.830596`，成为新的最高已验证提交。当前 `run.sh` 已切到第十九轮待测配置：只增加上述 `--seq_max_lens`，不继续自动运行分析脚本。
 
 ## 主要实验记录
 
@@ -219,10 +231,11 @@ seq_a:256,seq_b:256,seq_c:512,seq_d:512
 | 9 | `gamma=0.5` | `0.86437` | `0.823347` | `290.36` | 有效 |
 | 10 | `gamma=0.25` | `0.864323` | `0.825397` | `316.59` | 曾是 best |
 | 14 | `alpha=0.30,gamma=0.25` | `0.86485` | `0.824903` | `404.22` | 接近但低于第十轮 |
-| 15 | 增加 dense 分组 projector | `0.868160` | `0.829808` | `337.95` | 当前 best |
+| 15 | 增加 dense 分组 projector | `0.868160` | `0.829808` | `337.95` | 曾是 best |
 | 16 | 增加缺失值指示特征 | `0.866466` | `0.822428` | `186.53` | 低于第十五轮，不采用 |
 | 17 | 增加 dense 统计 log1p | `0.868440` | `0.829444` | `267.49` | 低于第十五轮，不采用 |
-| 18 | 训练后自动跑模型消融 CDF 分析 | 待分析 | 待测试 | 待测试 | 专门分析提交，不作为冲分配置 |
+| 18 | 训练后自动跑模型消融 CDF 分析 | `0.86788` | `0.830596` | `205.4` | 当前 best；推荐下一轮只改 `seq_c=256` |
+| 19 | CDF 推荐 `seq_c` 截断到 256 | 待测试 | 待测试 | 待测试 | 当前待测 |
 
 已验证但不采用的方向：
 
@@ -255,7 +268,7 @@ python3 infer.py
 python3 seq_truncation_ablation_cdf.py --max_batches 50
 ```
 
-训练平台提交时，`run.sh` 会在训练完成后自动执行该命令，并从 `TRAIN_CKPT_PATH` 查找最新 `*.best_model`。推理脚本会从 checkpoint 目录中的 `train_config.json` 恢复模型结构参数，保证训练和评测阶段的模型结构一致。已实现的结构开关同步到：
+第十八轮分析提交时，`run.sh` 在训练完成后自动执行该命令，并从 `TRAIN_CKPT_PATH` 查找最新 `*.best_model`。当前第十九轮正式测试配置不再自动运行分析脚本。推理脚本会从 checkpoint 目录中的 `train_config.json` 恢复模型结构参数，保证训练和评测阶段的模型结构一致。已实现的结构开关同步到：
 
 - `dataset.py`
 - `train.py`
@@ -273,4 +286,4 @@ python3 seq_truncation_ablation_cdf.py --max_batches 50
 2. 温和 focal loss 改善类别不均衡和难样本学习。
 3. dense 分组 projector 补上 user dense 内部语义分组，减少不同尺度特征混合建模造成的信息损失。
 
-第十六轮进一步尝试显式缺失值指示，但 public AUC 降到 `0.822428`，因此不作为最终方案。第十七轮继续尝试 dense 统计值 log1p 压缩，public AUC 为 `0.829444`，略低于第十五轮。第十八轮是训练后自动分析提交，只用来选择下一轮 `seq_max_lens` 单变量实验。当前最高已验证提交仍为第十五轮，public AUC `0.829808`，推理时间 `337.95s`。
+第十六轮进一步尝试显式缺失值指示，但 public AUC 降到 `0.822428`，因此不作为最终方案。第十七轮继续尝试 dense 统计值 log1p 压缩，public AUC 为 `0.829444`，略低于第十五轮。第十八轮训练后自动分析提交给出了 `seq_c=256` 的下一步推荐，同时 public AUC 达到 `0.830596`，是当前最高已验证提交。第十九轮只测试该 CDF 推荐的序列截断长度。
