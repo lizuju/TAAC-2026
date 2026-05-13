@@ -10,15 +10,9 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --num_queries 2 \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
-    --split_strategy time_order \
-    --lr_schedule warmup_cosine \
-    --lr_warmup_epochs 0.3 \
-    --lr_decay_epochs 5 \
-    --min_lr_ratio 0.1 \
     --use_global_time_features \
     --use_dense_group_projector \
-    --use_missing_indicators \
-    --use_aligned_int_dense \
+    --use_int_dense_pair_mlp \
     --loss_type focal \
     --focal_alpha 0.25 \
     --focal_gamma 0.25 \

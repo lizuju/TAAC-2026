@@ -1348,14 +1348,10 @@ class DenseGroupProjector(nn.Module):
 
     @staticmethod
     def _make_group_proj(group_dim: int, d_model: int) -> nn.Module:
-        layers: List[nn.Module] = []
-        if group_dim > 1:
-            layers.append(nn.LayerNorm(group_dim))
-        layers.extend([
+        return nn.Sequential(
             nn.Linear(group_dim, d_model),
             nn.LayerNorm(d_model),
-        ])
-        return nn.Sequential(*layers)
+        )
 
     @staticmethod
     def _build_user_dense_groups(
@@ -1413,7 +1409,7 @@ class DenseGroupProjector(nn.Module):
                 for _, offset, length in group
             ]
             group_x = torch.cat(slices, dim=-1)
-            tokens.append(F.silu(proj(group_x)))
+            tokens.append(proj(group_x))
 
         group_tokens = torch.stack(tokens, dim=1)  # (B, G, D)
         if group_tokens.shape[1] == 1:
@@ -1425,15 +1421,13 @@ class DenseGroupProjector(nn.Module):
         return merged
 
 
-class AlignedIntDenseProjector(nn.Module):
-    """Encode aligned user_int/user_dense pairs for fids 62-66.
+class IntDensePairMLPProjector(nn.Module):
+    """Encode aligned user_int/user_dense pairs with position-wise MLP fusion.
 
-    Dense values are treated as non-negative per-id statistics/weights. Each
-    fid is pooled independently, then all fid vectors are concatenated and
-    projected to ``d_model``.
+    Each aligned element is represented as ``MLP([Embedding(id), dense_value])``
+    before masked pooling. This treats the dense value as a feature attached to
+    the ID, not as a pooling weight.
     """
-
-    TARGET_FIDS = (62, 63, 64, 65, 66)
 
     def __init__(
         self,
@@ -1441,10 +1435,14 @@ class AlignedIntDenseProjector(nn.Module):
         user_dense_feature_specs: List[Tuple[int, int, int]],
         emb_dim: int,
         d_model: int,
+        target_fids: Tuple[int, ...],
+        dense_transform: str = 'positive_log',
         emb_skip_threshold: int = 0,
     ) -> None:
         super().__init__()
         self.d_model = d_model
+        self.target_fids = target_fids
+        self.dense_transform = dense_transform
         int_fid_to_spec = {
             fid: (vocab_size, offset, length)
             for fid, vocab_size, offset, length in user_int_feature_specs_with_fid
@@ -1458,13 +1456,14 @@ class AlignedIntDenseProjector(nn.Module):
         self.int_specs: List[Tuple[int, int]] = []
         self.dense_specs: List[Tuple[int, int]] = []
         self.embs = nn.ModuleList()
+        self.pair_mlps = nn.ModuleList()
 
-        for fid in self.TARGET_FIDS:
+        for fid in self.target_fids:
             int_spec = int_fid_to_spec.get(fid)
             dense_spec = dense_fid_to_spec.get(fid)
             if int_spec is None or dense_spec is None:
                 logging.warning(
-                    f"AlignedIntDenseProjector skip fid={fid}: "
+                    f"IntDensePairMLPProjector skip fid={fid}: "
                     "missing int or dense feature")
                 continue
 
@@ -1472,17 +1471,17 @@ class AlignedIntDenseProjector(nn.Module):
             dense_offset, dense_len = dense_spec
             if int_len != dense_len:
                 logging.warning(
-                    f"AlignedIntDenseProjector skip fid={fid}: "
+                    f"IntDensePairMLPProjector skip fid={fid}: "
                     f"int_len={int_len} != dense_len={dense_len}")
                 continue
             if int(vocab_size) <= 0:
                 logging.warning(
-                    f"AlignedIntDenseProjector skip fid={fid}: "
+                    f"IntDensePairMLPProjector skip fid={fid}: "
                     f"invalid vocab_size={vocab_size}")
                 continue
             if emb_skip_threshold > 0 and int(vocab_size) > emb_skip_threshold:
                 logging.info(
-                    f"AlignedIntDenseProjector skip fid={fid}: "
+                    f"IntDensePairMLPProjector skip fid={fid}: "
                     f"vocab_size={vocab_size} > emb_skip_threshold={emb_skip_threshold}")
                 continue
 
@@ -1490,6 +1489,7 @@ class AlignedIntDenseProjector(nn.Module):
             nn.init.xavier_normal_(emb.weight.data)
             emb.weight.data[0, :] = 0
             self.embs.append(emb)
+            self.pair_mlps.append(PairEncoder(emb_dim + 1, d_model))
             self.aligned_fids.append(fid)
             self.int_specs.append((int_offset, int_len))
             self.dense_specs.append((dense_offset, dense_len))
@@ -1497,15 +1497,26 @@ class AlignedIntDenseProjector(nn.Module):
         self.num_aligned_fids = len(self.aligned_fids)
         if self.num_aligned_fids > 0:
             self.proj = nn.Sequential(
-                nn.Linear(self.num_aligned_fids * emb_dim, d_model),
+                nn.Linear(self.num_aligned_fids * d_model, d_model),
                 nn.LayerNorm(d_model),
                 nn.SiLU(),
             )
             logging.info(
-                f"AlignedIntDenseProjector enabled fids: {self.aligned_fids}")
+                f"IntDensePairMLPProjector enabled fids: {self.aligned_fids}, "
+                f"dense_transform={self.dense_transform}")
         else:
             self.proj = None
-            logging.warning("AlignedIntDenseProjector found no usable aligned fids")
+            logging.warning("IntDensePairMLPProjector found no usable aligned fids")
+
+    def _transform_dense(self, values: torch.Tensor) -> torch.Tensor:
+        values = torch.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
+        if self.dense_transform == 'positive_log':
+            # 62-66 are large non-negative statistics; log1p keeps scale sane.
+            return torch.log1p(torch.clamp(values, min=0.0)) / 16.0
+        if self.dense_transform == 'raw':
+            # 89-91 are small signed aligned values, so preserve sign.
+            return values
+        raise ValueError(f"Unknown dense_transform: {self.dense_transform}")
 
     def forward(
         self,
@@ -1513,29 +1524,21 @@ class AlignedIntDenseProjector(nn.Module):
         user_dense_feats: torch.Tensor,
     ) -> torch.Tensor:
         pooled_fids = []
-        for emb, (int_offset, length), (dense_offset, _) in zip(
-            self.embs, self.int_specs, self.dense_specs
+        for emb, pair_mlp, (int_offset, length), (dense_offset, _) in zip(
+            self.embs, self.pair_mlps, self.int_specs, self.dense_specs
         ):
             ids = user_int_feats[:, int_offset:int_offset + length].long()
             stats = user_dense_feats[:, dense_offset:dense_offset + length]
             stats = stats.to(device=ids.device, dtype=emb.weight.dtype)
-            stats = torch.nan_to_num(stats, nan=0.0, posinf=0.0, neginf=0.0)
 
             valid = ids.ne(0)
-            dense_weights = torch.log1p(torch.clamp(stats, min=0.0))
-            dense_weights = dense_weights * valid.to(dtype=dense_weights.dtype)
-            dense_sum = dense_weights.sum(dim=1, keepdim=True)
+            dense_value = self._transform_dense(stats).unsqueeze(-1)
+            pair_vec = torch.cat([emb(ids), dense_value], dim=-1)
+            pair_repr = pair_mlp(pair_vec)
 
-            valid_weights = valid.to(dtype=dense_weights.dtype)
-            valid_count = valid_weights.sum(dim=1, keepdim=True).clamp(min=1.0)
-            mean_weights = valid_weights / valid_count
-
-            norm_weights = torch.where(
-                dense_sum > 0,
-                dense_weights / dense_sum.clamp(min=1e-6),
-                mean_weights,
-            )
-            pooled = (emb(ids) * norm_weights.unsqueeze(-1)).sum(dim=1)
+            valid_mask = valid.to(dtype=pair_repr.dtype).unsqueeze(-1)
+            denom = valid_mask.sum(dim=1).clamp(min=1.0)
+            pooled = (pair_repr * valid_mask).sum(dim=1) / denom
             pooled_fids.append(pooled)
 
         if not pooled_fids or self.proj is None:
@@ -1628,6 +1631,9 @@ class PCVRHyFormer(nn.Module):
         use_dense_group_projector: bool = False,
         use_missing_indicators: bool = False,
         use_aligned_int_dense: bool = False,
+        use_int_dense_pair_mlp: bool = False,
+        use_int_dense_pair_token: bool = False,
+        use_positionwise_89_91_fusion: bool = False,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1652,7 +1658,9 @@ class PCVRHyFormer(nn.Module):
         self.use_expert_head = use_expert_head
         self.use_dense_group_projector = use_dense_group_projector
         self.use_missing_indicators = use_missing_indicators
-        self.use_aligned_int_dense = use_aligned_int_dense
+        self.use_int_dense_pair_mlp = use_int_dense_pair_mlp or use_aligned_int_dense
+        self.use_int_dense_pair_token = use_int_dense_pair_token
+        self.use_positionwise_89_91_fusion = use_positionwise_89_91_fusion
         self.ns_tokenizer_type = ns_tokenizer_type
 
         # ================== NS Tokens Construction ==================
@@ -1720,24 +1728,46 @@ class PCVRHyFormer(nn.Module):
                     nn.LayerNorm(d_model),
                 )
 
-        self.aligned_int_dense_projector = None
-        self.aligned_int_dense_scale = None
-        if use_aligned_int_dense:
+        self.int_dense_pair_projector = None
+        self.int_dense_pair_scale = None
+        self.positionwise_89_91_projector = None
+        if self.use_int_dense_pair_mlp or self.use_int_dense_pair_token:
             if user_int_feature_specs_with_fid is None or user_dense_feature_specs is None:
                 logging.warning(
-                    "use_aligned_int_dense=True but user int/dense feature "
-                    "specs are unavailable; disabling aligned branch.")
+                    "Int-dense pair features requested but user int/dense "
+                    "specs are unavailable; disabling 62-66 pair branch.")
             else:
-                aligned_projector = AlignedIntDenseProjector(
+                pair_projector = IntDensePairMLPProjector(
                     user_int_feature_specs_with_fid=user_int_feature_specs_with_fid,
                     user_dense_feature_specs=user_dense_feature_specs,
                     emb_dim=emb_dim,
                     d_model=d_model,
+                    target_fids=(62, 63, 64, 65, 66),
+                    dense_transform='positive_log',
                     emb_skip_threshold=emb_skip_threshold,
                 )
-                if aligned_projector.num_aligned_fids > 0:
-                    self.aligned_int_dense_projector = aligned_projector
-                    self.aligned_int_dense_scale = nn.Parameter(torch.tensor(0.0))
+                if pair_projector.num_aligned_fids > 0:
+                    self.int_dense_pair_projector = pair_projector
+                    if self.use_int_dense_pair_mlp:
+                        self.int_dense_pair_scale = nn.Parameter(torch.tensor(0.0))
+
+        if self.use_positionwise_89_91_fusion:
+            if user_int_feature_specs_with_fid is None or user_dense_feature_specs is None:
+                logging.warning(
+                    "use_positionwise_89_91_fusion=True but user int/dense "
+                    "specs are unavailable; disabling 89-91 fusion branch.")
+            else:
+                pos_projector = IntDensePairMLPProjector(
+                    user_int_feature_specs_with_fid=user_int_feature_specs_with_fid,
+                    user_dense_feature_specs=user_dense_feature_specs,
+                    emb_dim=emb_dim,
+                    d_model=d_model,
+                    target_fids=(89, 90, 91),
+                    dense_transform='raw',
+                    emb_skip_threshold=emb_skip_threshold,
+                )
+                if pos_projector.num_aligned_fids > 0:
+                    self.positionwise_89_91_projector = pos_projector
 
         # Item dense feature projection (if available)
         self.has_item_dense = item_dense_dim > 0
@@ -1782,8 +1812,15 @@ class PCVRHyFormer(nn.Module):
                 f"user_dense_dim={user_dense_missing_dim}")
 
         # Total NS token count
+        extra_user_tokens = 0
+        if self.use_int_dense_pair_token and self.int_dense_pair_projector is not None:
+            extra_user_tokens += 1
+        if self.positionwise_89_91_projector is not None:
+            extra_user_tokens += 1
+
         self.num_ns = (num_user_ns + (1 if self.has_user_dense else 0)
-                       + num_item_ns + (1 if self.has_item_dense else 0))
+                       + num_item_ns + (1 if self.has_item_dense else 0)
+                       + extra_user_tokens)
 
         # ================== Check d_model % T == 0 constraint (full mode only) ==================
         T = num_queries * self.num_sequences + self.num_ns
@@ -2161,16 +2198,12 @@ class PCVRHyFormer(nn.Module):
         user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
 
-        if (
-            self.use_aligned_int_dense
-            and self.aligned_int_dense_projector is not None
-            and self.aligned_int_dense_scale is not None
-        ):
-            aligned_vec = self.aligned_int_dense_projector(
+        int_dense_pair_vec = None
+        if self.int_dense_pair_projector is not None:
+            int_dense_pair_vec = self.int_dense_pair_projector(
                 inputs.user_int_feats,
                 inputs.user_dense_feats,
             )
-            user_ns = user_ns + self.aligned_int_dense_scale * aligned_vec.unsqueeze(1)
 
         user_missing_vec = self._missing_residual(
             inputs.user_int_missing_feats,
@@ -2193,6 +2226,12 @@ class PCVRHyFormer(nn.Module):
         ns_parts = [user_ns]
         if self.has_user_dense:
             user_dense_vec = F.silu(self.user_dense_proj(inputs.user_dense_feats))
+            if (
+                self.use_int_dense_pair_mlp
+                and int_dense_pair_vec is not None
+                and self.int_dense_pair_scale is not None
+            ):
+                user_dense_vec = user_dense_vec + self.int_dense_pair_scale * int_dense_pair_vec
             dense_missing_vec = self._missing_residual(
                 inputs.user_dense_missing_feats,
                 self.user_dense_missing_proj,
@@ -2203,6 +2242,13 @@ class PCVRHyFormer(nn.Module):
                 user_dense_vec = user_dense_vec + dense_missing_vec
             user_dense_tok = user_dense_vec.unsqueeze(1)  # (B, 1, D)
             ns_parts.append(user_dense_tok)
+        if self.use_int_dense_pair_token and int_dense_pair_vec is not None:
+            ns_parts.append(int_dense_pair_vec.unsqueeze(1))
+        if self.positionwise_89_91_projector is not None:
+            ns_parts.append(self.positionwise_89_91_projector(
+                inputs.user_int_feats,
+                inputs.user_dense_feats,
+            ).unsqueeze(1))
         ns_parts.append(item_ns)
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)  # (B, 1, D)

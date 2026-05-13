@@ -186,8 +186,20 @@ def parse_args() -> argparse.Namespace:
                         help='Add zero-init residual projections for user/item int '
                              'and user dense missing indicators')
     parser.add_argument('--use_aligned_int_dense', action='store_true', default=False,
-                        help='Add zero-init residual weighted pooling for aligned '
-                             'user_int/user_dense fids 62-66 into user NS tokens')
+                        help='Legacy alias for --use_int_dense_pair_mlp')
+    parser.add_argument('--use_int_dense_pair_mlp', action='store_true', default=False,
+                        help='Add zero-init residual pair-MLP fusion for aligned '
+                             'user_int/user_dense fids 62-66 into the user dense token')
+    parser.add_argument('--use_int_dense_pair_token', action='store_true', default=False,
+                        help='Append one extra NS token from pair-MLP fusion of '
+                             'aligned user_int/user_dense fids 62-66. This changes '
+                             'num_ns and may require rank_mixer_mode=ffn_only or '
+                             'different NS-token counts.')
+    parser.add_argument('--use_positionwise_89_91_fusion', action='store_true', default=False,
+                        help='Append one extra NS token from position-wise fusion of '
+                             'aligned signed user_int/user_dense fids 89-91. This '
+                             'changes num_ns and may require rank_mixer_mode=ffn_only '
+                             'or different NS-token counts.')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -365,6 +377,9 @@ def main() -> None:
         "use_dense_group_projector": args.use_dense_group_projector,
         "use_missing_indicators": args.use_missing_indicators,
         "use_aligned_int_dense": args.use_aligned_int_dense,
+        "use_int_dense_pair_mlp": args.use_int_dense_pair_mlp,
+        "use_int_dense_pair_token": args.use_int_dense_pair_token,
+        "use_positionwise_89_91_fusion": args.use_positionwise_89_91_fusion,
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
