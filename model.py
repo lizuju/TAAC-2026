@@ -1288,6 +1288,7 @@ class PCVRHyFormer(nn.Module):
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
         use_global_time_features: bool = False,
+        global_time_scale: float = 1.0,
         use_global_day_bucket: bool = False,
         use_global_seq_len_features: bool = False,
         use_dense_group_projector: bool = False,
@@ -1312,6 +1313,7 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.use_global_time_features = use_global_time_features
+        self.global_time_scale = global_time_scale
         self.use_global_day_bucket = use_global_day_bucket
         self.use_global_seq_len_features = use_global_seq_len_features
         self.use_dense_group_projector = use_dense_group_projector
@@ -1771,7 +1773,7 @@ class PCVRHyFormer(nn.Module):
                 torch.sin(two_pi * week_phase),
                 torch.cos(two_pi * week_phase),
             ], dim=-1)
-            output = output + self.global_time_proj(time_feats)
+            output = output + self.global_time_scale * self.global_time_proj(time_feats)
         if self.use_global_day_bucket:
             day_ids = torch.div(timestamp.to(output.device), 86400, rounding_mode='floor').long()
             output = output + self.global_day_embedding(torch.remainder(day_ids, 512))

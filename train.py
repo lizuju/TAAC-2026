@@ -135,6 +135,8 @@ def parse_args() -> argparse.Namespace:
                         help='RoPE base frequency (default 10000)')
     parser.add_argument('--use_global_time_features', action='store_true', default=False,
                         help='Add cyclic global timestamp features to the final representation')
+    parser.add_argument('--global_time_scale', type=float, default=1.0,
+                        help='Scale applied to cyclic global timestamp features')
     parser.add_argument('--use_global_day_bucket', action='store_true', default=False,
                         help='Add a coarse absolute day bucket embedding from timestamp')
     parser.add_argument('--use_global_seq_len_features', action='store_true', default=False,
@@ -312,6 +314,7 @@ def main() -> None:
         "emb_skip_threshold": args.emb_skip_threshold,
         "seq_id_threshold": args.seq_id_threshold,
         "use_global_time_features": args.use_global_time_features,
+        "global_time_scale": args.global_time_scale,
         "use_global_day_bucket": args.use_global_day_bucket,
         "use_global_seq_len_features": args.use_global_seq_len_features,
         "use_dense_group_projector": args.use_dense_group_projector,

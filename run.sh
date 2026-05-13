@@ -12,8 +12,8 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --num_queries 2 \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
-    --seq_max_lens seq_a:256,seq_b:256,seq_c:256,seq_d:512 \
     --use_global_time_features \
+    --global_time_scale 0.5 \
     --use_dense_group_projector \
     --loss_type focal \
     --focal_alpha 0.25 \
