@@ -13,11 +13,12 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
     --use_global_time_features \
-    --global_time_scale 0.5 \
     --use_dense_group_projector \
     --loss_type focal \
     --focal_alpha 0.25 \
     --focal_gamma 0.25 \
+    --lr_scheduler cosine \
+    --lr_warmup_ratio 0.05 \
     --num_workers 8 \
     "$@"
 
