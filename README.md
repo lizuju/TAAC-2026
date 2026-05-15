@@ -16,7 +16,7 @@
 
 相对第一轮 best baseline `0.812437`，public AUC 提升 `+0.018159`。相对第十五轮 best `0.829808`，第十八轮继续提升 `+0.000788`。
 
-第十六轮在第十五轮基础上只增加 `--use_missing_indicators`，用于显式建模缺失值模式。该轮 public AUC 为 `0.822428`，低于第十五轮，因此不采用。第十七轮在第十五轮基础上只增加 `--use_dense_stat_log1p`，用于压缩 `user_dense_feats_62-66` 的大尺度统计值，public AUC 为 `0.829444`，也低于第十五轮，因此不采用。第十八轮是专门分析提交：训练第十五轮 best 后自动运行模型消融 CDF 工具，同时本次提交 public AUC 达到新的 best。第十九轮按 CDF 推荐只把 `seq_c` 截断长度从 `512` 改为 `256`，public AUC 降到 `0.826961`，因此不采用。第二十轮只测试全局时间特征降权，public AUC 降到 `0.826417`，因此也不采用。第二十一轮只测试 dense AdamW 的 warmup + cosine 调度，public AUC 降到 `0.826405`，因此不采用。第二十二轮只测试将 `focal_alpha` 从 `0.25` 降到 `0.20`。
+第十六轮在第十五轮基础上只增加 `--use_missing_indicators`，用于显式建模缺失值模式。该轮 public AUC 为 `0.822428`，低于第十五轮，因此不采用。第十七轮在第十五轮基础上只增加 `--use_dense_stat_log1p`，用于压缩 `user_dense_feats_62-66` 的大尺度统计值，public AUC 为 `0.829444`，也低于第十五轮，因此不采用。第十八轮是专门分析提交：训练第十五轮 best 后自动运行模型消融 CDF 工具，同时本次提交 public AUC 达到新的 best。第十九轮按 CDF 推荐只把 `seq_c` 截断长度从 `512` 改为 `256`，public AUC 降到 `0.826961`，因此不采用。第二十轮只测试全局时间特征降权，public AUC 降到 `0.826417`，因此也不采用。第二十一轮只测试 dense AdamW 的 warmup + cosine 调度，public AUC 降到 `0.826405`，因此不采用。第二十二轮只测试将 `focal_alpha` 从 `0.25` 降到 `0.20`，public AUC 降到 `0.827277`，因此不采用。第二十三轮只测试删除高缺失 scalar int 特征。
 
 ## 当前待测配置
 
@@ -32,14 +32,15 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --emb_skip_threshold 1000000 \
     --use_global_time_features \
     --use_dense_group_projector \
+    --drop_high_missing_scalar_ints \
     --loss_type focal \
-    --focal_alpha 0.20 \
+    --focal_alpha 0.25 \
     --focal_gamma 0.25 \
     --num_workers 8 \
     "$@"
 ```
 
-该配置是第二十二轮待测配置，只在第十八轮 best 基础上把 `focal_alpha` 从 `0.25` 降到 `0.20`。最高已验证配置仍为第十八轮，即 `focal_alpha=0.25`。本轮不叠加已验证掉分的 `valid_ratio=0.05`、`user_ns_tokens=4/item_ns_tokens=3`、`lr=0.0002`、`reinit_cardinality_threshold=100000`、`use_global_day_bucket`、`use_global_seq_len_features`、`use_missing_indicators`、`use_dense_stat_log1p`、`seq_c=256`、`global_time_scale=0.5`、`lr_scheduler=cosine` 等参数，也不改 batch size、NS token 配比或 dense 分组结构。
+该配置是第二十三轮待测配置，只在第十八轮 best 基础上删除 demo 中缺失率超过 50% 的 scalar int 字段。最高已验证配置仍为第十八轮，即不启用 `--drop_high_missing_scalar_ints`。本轮不叠加已验证掉分的 `valid_ratio=0.05`、`user_ns_tokens=4/item_ns_tokens=3`、`lr=0.0002`、`reinit_cardinality_threshold=100000`、`use_global_day_bucket`、`use_global_seq_len_features`、`use_missing_indicators`、`use_dense_stat_log1p`、`seq_c=256`、`global_time_scale=0.5`、`lr_scheduler=cosine`、`focal_alpha=0.20` 等参数，也不改 batch size、NS token 配比或 dense 分组结构。
 
 ## 模型结构
 
@@ -239,7 +240,8 @@ Next run.sh candidate:
 | 19 | CDF 推荐 `seq_c` 截断到 256 | `0.86777` | `0.826961` | `263.25` | 低于第十八轮，不采用 |
 | 20 | 全局时间特征降权到 `0.5` | `0.86799` | `0.826417` | `345.77` | 低于第十八轮，不采用 |
 | 21 | Dense AdamW warmup + cosine | `0.868498` | `0.826405` | `370.63` | 低于第十八轮，不采用 |
-| 22 | `focal_alpha=0.20` | 待测试 | 待测试 | 待测试 | 当前待测 |
+| 22 | `focal_alpha=0.20` | `0.868014` | `0.827277` | `349.26` | 低于第十八轮，不采用 |
+| 23 | 删除高缺失 scalar int 特征 | 待测试 | 待测试 | 待测试 | 当前待测 |
 
 已验证但不采用的方向：
 
@@ -254,6 +256,7 @@ Next run.sh candidate:
 - `--seq_max_lens seq_a:256,seq_b:256,seq_c:256,seq_d:512`：public AUC 为 `0.826961`，低于第十八轮。
 - `--global_time_scale 0.5`：public AUC 为 `0.826417`，低于第十八轮。
 - `--lr_scheduler cosine --lr_warmup_ratio 0.05`：public AUC 为 `0.826405`，低于第十八轮。
+- `--focal_alpha 0.20`：public AUC 为 `0.827277`，低于第十八轮。
 
 ## 训练与推理入口
 
@@ -293,4 +296,4 @@ python3 seq_truncation_ablation_cdf.py --max_batches 50
 2. 温和 focal loss 改善类别不均衡和难样本学习。
 3. dense 分组 projector 补上 user dense 内部语义分组，减少不同尺度特征混合建模造成的信息损失。
 
-第十六轮进一步尝试显式缺失值指示，但 public AUC 降到 `0.822428`，因此不作为最终方案。第十七轮继续尝试 dense 统计值 log1p 压缩，public AUC 为 `0.829444`，略低于第十五轮。第十八轮训练后自动分析提交给出了 `seq_c=256` 的下一步推荐，同时 public AUC 达到 `0.830596`，是当前最高已验证提交。第十九轮只测试该 CDF 推荐的序列截断长度，但 public AUC 降到 `0.826961`，因此恢复第十八轮 best。第二十轮只测试 `global_time_scale=0.5`，public AUC 降到 `0.826417`，说明降低全局时间特征强度没有带来收益。第二十一轮只测试 dense AdamW 的 warmup + cosine 调度，public AUC 降到 `0.826405`，因此不采用。第二十二轮只测试 `focal_alpha=0.20`。
+第十六轮进一步尝试显式缺失值指示，但 public AUC 降到 `0.822428`，因此不作为最终方案。第十七轮继续尝试 dense 统计值 log1p 压缩，public AUC 为 `0.829444`，略低于第十五轮。第十八轮训练后自动分析提交给出了 `seq_c=256` 的下一步推荐，同时 public AUC 达到 `0.830596`，是当前最高已验证提交。第十九轮只测试该 CDF 推荐的序列截断长度，但 public AUC 降到 `0.826961`，因此恢复第十八轮 best。第二十轮只测试 `global_time_scale=0.5`，public AUC 降到 `0.826417`，说明降低全局时间特征强度没有带来收益。第二十一轮只测试 dense AdamW 的 warmup + cosine 调度，public AUC 降到 `0.826405`，因此不采用。第二十二轮只测试 `focal_alpha=0.20`，public AUC 降到 `0.827277`，因此不采用。第二十三轮只测试删除高缺失 scalar int 特征。

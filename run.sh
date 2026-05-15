@@ -14,8 +14,9 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --emb_skip_threshold 1000000 \
     --use_global_time_features \
     --use_dense_group_projector \
+    --drop_high_missing_scalar_ints \
     --loss_type focal \
-    --focal_alpha 0.20 \
+    --focal_alpha 0.25 \
     --focal_gamma 0.25 \
     --num_workers 8 \
     "$@"

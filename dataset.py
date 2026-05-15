@@ -131,6 +131,9 @@ BUCKET_BOUNDARIES = np.array([
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
+HIGH_MISSING_USER_INT_FIDS = {86, 99, 100, 101, 102, 103, 109}
+HIGH_MISSING_ITEM_INT_FIDS = {83, 84, 85}
+
 
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
@@ -153,6 +156,7 @@ class PCVRParquetDataset(IterableDataset):
         row_group_range: Optional[Tuple[int, int]] = None,
         clip_vocab: bool = True,
         is_training: bool = True,
+        drop_high_missing_scalar_ints: bool = False,
     ) -> None:
         """
         Args:
@@ -188,6 +192,7 @@ class PCVRParquetDataset(IterableDataset):
         self.buffer_batches = buffer_batches
         self.clip_vocab = clip_vocab
         self.is_training = is_training
+        self.drop_high_missing_scalar_ints = drop_high_missing_scalar_ints
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -279,6 +284,15 @@ class PCVRParquetDataset(IterableDataset):
 
         # ---- user_int: [[fid, vocab_size, dim], ...] ----
         self._user_int_cols: List[List[int]] = raw['user_int']
+        if self.drop_high_missing_scalar_ints:
+            before = len(self._user_int_cols)
+            self._user_int_cols = [
+                col for col in self._user_int_cols
+                if not (col[0] in HIGH_MISSING_USER_INT_FIDS and col[2] == 1)
+            ]
+            logging.info(
+                f"drop_high_missing_scalar_ints: skipped {before - len(self._user_int_cols)} user scalar int features"
+            )
         self.user_int_schema: FeatureSchema = FeatureSchema()
         self.user_int_vocab_sizes: List[int] = []
         for fid, vs, dim in self._user_int_cols:
@@ -287,6 +301,15 @@ class PCVRParquetDataset(IterableDataset):
 
         # ---- item_int ----
         self._item_int_cols: List[List[int]] = raw['item_int']
+        if self.drop_high_missing_scalar_ints:
+            before = len(self._item_int_cols)
+            self._item_int_cols = [
+                col for col in self._item_int_cols
+                if not (col[0] in HIGH_MISSING_ITEM_INT_FIDS and col[2] == 1)
+            ]
+            logging.info(
+                f"drop_high_missing_scalar_ints: skipped {before - len(self._item_int_cols)} item scalar int features"
+            )
         self.item_int_schema: FeatureSchema = FeatureSchema()
         self.item_int_vocab_sizes: List[int] = []
         for fid, vs, dim in self._item_int_cols:
@@ -729,6 +752,7 @@ def get_pcvr_data(
     seed: int = 42,
     clip_vocab: bool = True,
     seq_max_lens: Optional[Dict[str, int]] = None,
+    drop_high_missing_scalar_ints: bool = False,
     **kwargs: Any,
 ) -> Tuple[DataLoader, DataLoader, PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
@@ -777,6 +801,7 @@ def get_pcvr_data(
         buffer_batches=buffer_batches,
         row_group_range=(0, n_train_rgs),
         clip_vocab=clip_vocab,
+        drop_high_missing_scalar_ints=drop_high_missing_scalar_ints,
     )
 
     use_cuda = torch.cuda.is_available()
@@ -799,6 +824,7 @@ def get_pcvr_data(
         buffer_batches=0,
         row_group_range=(n_train_rgs, total_rgs),
         clip_vocab=clip_vocab,
+        drop_high_missing_scalar_ints=drop_high_missing_scalar_ints,
     )
     valid_loader = DataLoader(
         valid_dataset, batch_size=None,

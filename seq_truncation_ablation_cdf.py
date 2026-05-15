@@ -124,6 +124,7 @@ def make_valid_loader(
     seq_max_lens: Dict[str, int],
     valid_ratio: float,
     num_workers: int,
+    drop_high_missing_scalar_ints: bool,
 ) -> DataLoader:
     row_group_range = validation_row_group_range(data_dir, valid_ratio)
     dataset = PCVRParquetDataset(
@@ -135,6 +136,7 @@ def make_valid_loader(
         buffer_batches=0,
         row_group_range=row_group_range,
         is_training=True,
+        drop_high_missing_scalar_ints=drop_high_missing_scalar_ints,
     )
     kwargs = {}
     if num_workers > 0:
@@ -317,6 +319,7 @@ def main() -> None:
     seq_max_lens = _parse_seq_max_lens(train_config.get("seq_max_lens", _FALLBACK_SEQ_MAX_LENS))
     valid_ratio = args.valid_ratio or float(train_config.get("valid_ratio", 0.1))
     batch_size = args.batch_size or int(train_config.get("batch_size", _FALLBACK_BATCH_SIZE))
+    drop_high_missing_scalar_ints = bool(train_config.get("drop_high_missing_scalar_ints", False))
 
     logging.info("schema_path: %s", schema_path)
     logging.info("baseline seq_max_lens: %s", format_seq_max_lens(seq_max_lens))
@@ -331,6 +334,7 @@ def main() -> None:
         buffer_batches=0,
         row_group_range=validation_row_group_range(args.data_dir, valid_ratio),
         is_training=True,
+        drop_high_missing_scalar_ints=drop_high_missing_scalar_ints,
     )
     model_cfg = resolve_model_cfg(train_config)
     ns_groups_json = train_config.get("ns_groups_json")
@@ -348,7 +352,8 @@ def main() -> None:
     load_model_state_strict(model, find_ckpt_path(model_dir), args.device)
 
     base_loader = make_valid_loader(
-        args.data_dir, schema_path, batch_size, seq_max_lens, valid_ratio, args.num_workers)
+        args.data_dir, schema_path, batch_size, seq_max_lens, valid_ratio,
+        args.num_workers, drop_high_missing_scalar_ints)
     baseline_metrics = evaluate(model, base_loader, args.device, args.max_batches)
 
     by_domain: Dict[str, List[CandidateResult]] = {}
@@ -368,6 +373,7 @@ def main() -> None:
                     with_candidate_length(seq_max_lens, domain, length),
                     valid_ratio,
                     args.num_workers,
+                    drop_high_missing_scalar_ints,
                 )
                 metrics = evaluate(model, loader, args.device, args.max_batches)
             results.append(CandidateResult(
