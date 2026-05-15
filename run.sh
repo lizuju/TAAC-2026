@@ -15,10 +15,8 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --use_global_time_features \
     --use_dense_group_projector \
     --loss_type focal \
-    --focal_alpha 0.25 \
+    --focal_alpha 0.20 \
     --focal_gamma 0.25 \
-    --lr_scheduler cosine \
-    --lr_warmup_ratio 0.05 \
     --num_workers 8 \
     "$@"
 
