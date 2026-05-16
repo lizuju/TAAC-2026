@@ -133,6 +133,7 @@ NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
 HIGH_MISSING_USER_INT_FIDS = {86, 99, 100, 101, 102, 103, 109}
 HIGH_MISSING_ITEM_INT_FIDS = {83, 84, 85}
+HASHED_ITEM_ID_FID = 1000001
 
 
 class PCVRParquetDataset(IterableDataset):
@@ -157,6 +158,8 @@ class PCVRParquetDataset(IterableDataset):
         clip_vocab: bool = True,
         is_training: bool = True,
         drop_high_missing_scalar_ints: bool = False,
+        use_hashed_item_id: bool = False,
+        item_id_hash_buckets: int = 524288,
     ) -> None:
         """
         Args:
@@ -193,6 +196,11 @@ class PCVRParquetDataset(IterableDataset):
         self.clip_vocab = clip_vocab
         self.is_training = is_training
         self.drop_high_missing_scalar_ints = drop_high_missing_scalar_ints
+        self.use_hashed_item_id = use_hashed_item_id
+        self.item_id_hash_buckets = item_id_hash_buckets
+        if self.use_hashed_item_id and self.item_id_hash_buckets < 1:
+            raise ValueError("item_id_hash_buckets must be positive")
+        self._hashed_item_id_offset: Optional[int] = None
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -315,6 +323,16 @@ class PCVRParquetDataset(IterableDataset):
         for fid, vs, dim in self._item_int_cols:
             self.item_int_schema.add(fid, dim)
             self.item_int_vocab_sizes.extend([vs] * dim)
+        if self.use_hashed_item_id:
+            self._hashed_item_id_offset = self.item_int_schema.total_dim
+            vocab_size = self.item_id_hash_buckets + 1
+            self._item_int_cols.append([HASHED_ITEM_ID_FID, vocab_size, 1])
+            self.item_int_schema.add(HASHED_ITEM_ID_FID, 1)
+            self.item_int_vocab_sizes.append(vocab_size)
+            logging.info(
+                f"use_hashed_item_id: added synthetic item int fid={HASHED_ITEM_ID_FID}, "
+                f"hash_buckets={self.item_id_hash_buckets}"
+            )
 
         # ---- user_dense: [[fid, dim], ...] ----
         self._user_dense_cols: List[List[int]] = raw['user_dense']
@@ -608,6 +626,16 @@ class PCVRParquetDataset(IterableDataset):
         item_int[:] = 0
         item_int_missing[:] = 0
         for feature_idx, (ci, dim, offset, vs) in enumerate(self._item_int_plan):
+            if ci is None and self.use_hashed_item_id and offset == self._hashed_item_id_offset:
+                col = batch.column(self._col_idx['item_id'])
+                raw = col.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
+                missing = self._null_mask(col, B) | (raw <= 0)
+                hashed = np.zeros(B, dtype=np.int64)
+                valid = ~missing
+                hashed[valid] = np.remainder(raw[valid], self.item_id_hash_buckets) + 1
+                item_int_missing[:, feature_idx] = missing
+                item_int[:, offset] = hashed
+                continue
             col = batch.column(ci)
             if dim == 1:
                 arr = col.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
@@ -753,6 +781,8 @@ def get_pcvr_data(
     clip_vocab: bool = True,
     seq_max_lens: Optional[Dict[str, int]] = None,
     drop_high_missing_scalar_ints: bool = False,
+    use_hashed_item_id: bool = False,
+    item_id_hash_buckets: int = 524288,
     **kwargs: Any,
 ) -> Tuple[DataLoader, DataLoader, PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
@@ -802,6 +832,8 @@ def get_pcvr_data(
         row_group_range=(0, n_train_rgs),
         clip_vocab=clip_vocab,
         drop_high_missing_scalar_ints=drop_high_missing_scalar_ints,
+        use_hashed_item_id=use_hashed_item_id,
+        item_id_hash_buckets=item_id_hash_buckets,
     )
 
     use_cuda = torch.cuda.is_available()
@@ -825,6 +857,8 @@ def get_pcvr_data(
         row_group_range=(n_train_rgs, total_rgs),
         clip_vocab=clip_vocab,
         drop_high_missing_scalar_ints=drop_high_missing_scalar_ints,
+        use_hashed_item_id=use_hashed_item_id,
+        item_id_hash_buckets=item_id_hash_buckets,
     )
     valid_loader = DataLoader(
         valid_dataset, batch_size=None,

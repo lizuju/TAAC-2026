@@ -125,6 +125,8 @@ def make_valid_loader(
     valid_ratio: float,
     num_workers: int,
     drop_high_missing_scalar_ints: bool,
+    use_hashed_item_id: bool,
+    item_id_hash_buckets: int,
 ) -> DataLoader:
     row_group_range = validation_row_group_range(data_dir, valid_ratio)
     dataset = PCVRParquetDataset(
@@ -137,6 +139,8 @@ def make_valid_loader(
         row_group_range=row_group_range,
         is_training=True,
         drop_high_missing_scalar_ints=drop_high_missing_scalar_ints,
+        use_hashed_item_id=use_hashed_item_id,
+        item_id_hash_buckets=item_id_hash_buckets,
     )
     kwargs = {}
     if num_workers > 0:
@@ -320,6 +324,8 @@ def main() -> None:
     valid_ratio = args.valid_ratio or float(train_config.get("valid_ratio", 0.1))
     batch_size = args.batch_size or int(train_config.get("batch_size", _FALLBACK_BATCH_SIZE))
     drop_high_missing_scalar_ints = bool(train_config.get("drop_high_missing_scalar_ints", False))
+    use_hashed_item_id = bool(train_config.get("use_hashed_item_id", False))
+    item_id_hash_buckets = int(train_config.get("item_id_hash_buckets", 524288))
 
     logging.info("schema_path: %s", schema_path)
     logging.info("baseline seq_max_lens: %s", format_seq_max_lens(seq_max_lens))
@@ -335,6 +341,8 @@ def main() -> None:
         row_group_range=validation_row_group_range(args.data_dir, valid_ratio),
         is_training=True,
         drop_high_missing_scalar_ints=drop_high_missing_scalar_ints,
+        use_hashed_item_id=use_hashed_item_id,
+        item_id_hash_buckets=item_id_hash_buckets,
     )
     model_cfg = resolve_model_cfg(train_config)
     ns_groups_json = train_config.get("ns_groups_json")
@@ -353,7 +361,8 @@ def main() -> None:
 
     base_loader = make_valid_loader(
         args.data_dir, schema_path, batch_size, seq_max_lens, valid_ratio,
-        args.num_workers, drop_high_missing_scalar_ints)
+        args.num_workers, drop_high_missing_scalar_ints,
+        use_hashed_item_id, item_id_hash_buckets)
     baseline_metrics = evaluate(model, base_loader, args.device, args.max_batches)
 
     by_domain: Dict[str, List[CandidateResult]] = {}
@@ -374,6 +383,8 @@ def main() -> None:
                     valid_ratio,
                     args.num_workers,
                     drop_high_missing_scalar_ints,
+                    use_hashed_item_id,
+                    item_id_hash_buckets,
                 )
                 metrics = evaluate(model, loader, args.device, args.max_batches)
             results.append(CandidateResult(

@@ -91,6 +91,10 @@ def parse_args() -> argparse.Namespace:
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
     parser.add_argument('--drop_high_missing_scalar_ints', action='store_true', default=False,
                         help='Drop scalar int features whose demo missing rate exceeds 50 percent')
+    parser.add_argument('--use_hashed_item_id', action='store_true', default=False,
+                        help='Append hashed raw item_id as one extra item int feature')
+    parser.add_argument('--item_id_hash_buckets', type=int, default=524288,
+                        help='Number of non-padding hash buckets for --use_hashed_item_id')
 
     # Model hyperparameters.
     parser.add_argument('--d_model', type=int, default=64,
@@ -271,6 +275,8 @@ def main() -> None:
         seed=args.seed,
         seq_max_lens=seq_max_lens,
         drop_high_missing_scalar_ints=args.drop_high_missing_scalar_ints,
+        use_hashed_item_id=args.use_hashed_item_id,
+        item_id_hash_buckets=args.item_id_hash_buckets,
     )
 
     # ---- NS groups ----

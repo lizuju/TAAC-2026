@@ -353,6 +353,8 @@ def main() -> None:
         buffer_batches=0,
         is_training=False,
         drop_high_missing_scalar_ints=bool(train_config.get('drop_high_missing_scalar_ints', False)),
+        use_hashed_item_id=bool(train_config.get('use_hashed_item_id', False)),
+        item_id_hash_buckets=int(train_config.get('item_id_hash_buckets', 524288)),
     )
     total_test_samples = test_dataset.num_rows
     logging.info(f"Total test samples: {total_test_samples}")
