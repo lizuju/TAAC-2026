@@ -1250,6 +1250,47 @@ class DenseGroupProjector(nn.Module):
         return (stacked * weights).sum(dim=1)
 
 
+class DINLiteTargetAttention(nn.Module):
+    def __init__(self, d_model: int, num_sequences: int) -> None:
+        super().__init__()
+        self.target_norm = nn.LayerNorm(d_model)
+        self.score_mlp = nn.Sequential(
+            nn.Linear(d_model * 4, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, 1),
+        )
+        self.output_proj = nn.Sequential(
+            nn.Linear(num_sequences * d_model, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+        )
+        self.scale = nn.Parameter(torch.tensor(0.0))
+
+    def forward(
+        self,
+        item_ns: torch.Tensor,
+        seq_tokens_list: List[torch.Tensor],
+        seq_masks_list: List[torch.Tensor],
+    ) -> torch.Tensor:
+        target = self.target_norm(item_ns.mean(dim=1))
+        pooled_list = []
+        for seq_tokens, mask in zip(seq_tokens_list, seq_masks_list):
+            target_seq = target.unsqueeze(1).expand(-1, seq_tokens.shape[1], -1)
+            score_input = torch.cat([
+                seq_tokens,
+                target_seq,
+                seq_tokens * target_seq,
+                seq_tokens - target_seq,
+            ], dim=-1)
+            scores = self.score_mlp(score_input).squeeze(-1)
+            valid = ~mask
+            scores = scores.masked_fill(~valid, -1e9)
+            weights = torch.softmax(scores, dim=1) * valid.to(dtype=scores.dtype)
+            weights = weights / weights.sum(dim=1, keepdim=True).clamp(min=1e-6)
+            pooled_list.append((seq_tokens * weights.unsqueeze(-1)).sum(dim=1))
+        return self.scale * self.output_proj(torch.cat(pooled_list, dim=-1))
+
+
 class PCVRHyFormer(nn.Module):
     """PCVRHyFormer model for post-click conversion rate prediction.
 
@@ -1294,6 +1335,7 @@ class PCVRHyFormer(nn.Module):
         use_dense_group_projector: bool = False,
         use_dense_stat_log1p: bool = False,
         use_missing_indicators: bool = False,
+        use_din_lite: bool = False,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1319,6 +1361,7 @@ class PCVRHyFormer(nn.Module):
         self.use_dense_group_projector = use_dense_group_projector
         self.use_dense_stat_log1p = use_dense_stat_log1p
         self.use_missing_indicators = use_missing_indicators
+        self.use_din_lite = use_din_lite
         self.ns_tokenizer_type = ns_tokenizer_type
         self.dense_stat_log1p_slices = [
             (offset, length)
@@ -1538,6 +1581,8 @@ class PCVRHyFormer(nn.Module):
                 nn.LayerNorm(d_model),
                 nn.SiLU(),
             )
+        if use_din_lite:
+            self.din_lite = DINLiteTargetAttention(d_model, self.num_sequences)
 
         # Dropout
         self.emb_dropout = nn.Dropout(dropout_rate)
@@ -1880,6 +1925,8 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=self.training
         )
+        if self.use_din_lite:
+            output = output + self.din_lite(item_ns, seq_tokens_list, seq_masks_list)
         output = self._add_global_time_features(output, inputs.timestamp)
         output = self._add_global_seq_len_features(output, inputs.seq_lens, inputs.seq_data)
 
@@ -1928,6 +1975,8 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=False
         )
+        if self.use_din_lite:
+            output = output + self.din_lite(item_ns, seq_tokens_list, seq_masks_list)
         output = self._add_global_time_features(output, inputs.timestamp)
         output = self._add_global_seq_len_features(output, inputs.seq_lens, inputs.seq_data)
 

@@ -14,8 +14,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --emb_skip_threshold 1000000 \
     --use_global_time_features \
     --use_dense_group_projector \
-    --use_hashed_item_id \
-    --item_id_hash_buckets 524288 \
+    --use_din_lite \
     --loss_type focal \
     --focal_alpha 0.25 \
     --focal_gamma 0.25 \

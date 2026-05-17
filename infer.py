@@ -72,6 +72,7 @@ _FALLBACK_MODEL_CFG = {
     'use_dense_group_projector': False,
     'use_dense_stat_log1p': False,
     'use_missing_indicators': False,
+    'use_din_lite': False,
     'ns_tokenizer_type': 'rankmixer',
     'user_ns_tokens': 0,
     'item_ns_tokens': 0,
