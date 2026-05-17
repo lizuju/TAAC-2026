@@ -200,6 +200,10 @@ def parse_args() -> argparse.Namespace:
                              'extra dropout(rate*2) during training to reduce overfitting. '
                              'Features at or below this threshold are treated as side-info '
                              'and receive no extra dropout.')
+    parser.add_argument('--use_seq_hash_embeddings', action='store_true', default=False,
+                        help='Hash sequence features skipped by emb_skip_threshold instead of zeroing them')
+    parser.add_argument('--seq_hash_buckets', type=int, default=262144,
+                        help='Hash buckets for --use_seq_hash_embeddings')
 
     _default_ns_groups = os.path.join(
         os.path.dirname(os.path.abspath(__file__)), 'ns_groups.json')
@@ -329,6 +333,8 @@ def main() -> None:
         "rope_base": args.rope_base,
         "emb_skip_threshold": args.emb_skip_threshold,
         "seq_id_threshold": args.seq_id_threshold,
+        "use_seq_hash_embeddings": args.use_seq_hash_embeddings,
+        "seq_hash_buckets": args.seq_hash_buckets,
         "use_global_time_features": args.use_global_time_features,
         "global_time_scale": args.global_time_scale,
         "use_global_day_bucket": args.use_global_day_bucket,

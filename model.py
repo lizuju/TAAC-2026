@@ -1328,6 +1328,8 @@ class PCVRHyFormer(nn.Module):
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
+        use_seq_hash_embeddings: bool = False,
+        seq_hash_buckets: int = 262144,
         use_global_time_features: bool = False,
         global_time_scale: float = 1.0,
         use_global_day_bucket: bool = False,
@@ -1354,6 +1356,8 @@ class PCVRHyFormer(nn.Module):
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
+        self.use_seq_hash_embeddings = use_seq_hash_embeddings
+        self.seq_hash_buckets = seq_hash_buckets
         self.use_global_time_features = use_global_time_features
         self.global_time_scale = global_time_scale
         self.use_global_day_bucket = use_global_day_bucket
@@ -1484,12 +1488,20 @@ class PCVRHyFormer(nn.Module):
             """Create embedding list, returning None for features skipped via
             emb_skip_threshold or with no vocab info (vs<=0)."""
             embs_raw = []
+            hash_flags = []
             for vs in vocab_sizes:
-                skip = int(vs) <= 0 or (emb_skip_threshold > 0 and int(vs) > emb_skip_threshold)
+                skipped_by_threshold = emb_skip_threshold > 0 and int(vs) > emb_skip_threshold
+                use_hash = use_seq_hash_embeddings and skipped_by_threshold
+                skip = int(vs) <= 0 or (skipped_by_threshold and not use_hash)
                 if skip:
                     embs_raw.append(None)
+                    hash_flags.append(False)
+                elif use_hash:
+                    embs_raw.append(nn.Embedding(seq_hash_buckets + 1, emb_dim, padding_idx=0))
+                    hash_flags.append(True)
                 else:
                     embs_raw.append(nn.Embedding(int(vs) + 1, emb_dim, padding_idx=0))
+                    hash_flags.append(False)
             module_list = nn.ModuleList([e for e in embs_raw if e is not None])
             # Map from position index to real index in module_list (-1 if skipped)
             index_map = []
@@ -1501,21 +1513,23 @@ class PCVRHyFormer(nn.Module):
                 else:
                     index_map.append(-1)
             is_id = [int(vs) > seq_id_threshold for vs in vocab_sizes]
-            return module_list, index_map, is_id
+            return module_list, index_map, is_id, hash_flags
 
         # ================== Dynamic Sequence Embeddings ==================
         self._seq_embs = nn.ModuleDict()
         self._seq_emb_index = {}    # domain -> index_map
         self._seq_is_id = {}        # domain -> is_id list
+        self._seq_hash_flags = {}   # domain -> hash embedding flags
         self._seq_vocab_sizes = {}  # domain -> vocab_sizes list
         self._seq_proj = nn.ModuleDict()
 
         for domain in self.seq_domains:
             vs = seq_vocab_sizes[domain]
-            embs, idx_map, is_id = _make_seq_embs(vs)
+            embs, idx_map, is_id, hash_flags = _make_seq_embs(vs)
             self._seq_embs[domain] = embs
             self._seq_emb_index[domain] = idx_map
             self._seq_is_id[domain] = is_id
+            self._seq_hash_flags[domain] = hash_flags
             self._seq_vocab_sizes[domain] = vs
             self._seq_proj[domain] = nn.Sequential(
                 nn.Linear(len(vs) * emb_dim, d_model),
@@ -1608,6 +1622,11 @@ class PCVRHyFormer(nn.Module):
                 f, t = _count_filtered(self._seq_vocab_sizes[domain], self._seq_emb_index[domain])
                 if f > 0:
                     logging.info(f"emb_skip_threshold={emb_skip_threshold}: {domain} skipped {f}/{t} features")
+                h = sum(1 for flag in self._seq_hash_flags[domain] if flag)
+                if h > 0:
+                    logging.info(
+                        f"use_seq_hash_embeddings: {domain} hashed {h}/{t} skipped features "
+                        f"with {seq_hash_buckets} buckets")
             for name, tokenizer in [
                 ("user_ns", self.user_ns_tokenizer),
                 ("item_ns", self.item_ns_tokenizer),
@@ -1716,6 +1735,7 @@ class PCVRHyFormer(nn.Module):
         proj: nn.Module,
         is_id: List[bool],
         emb_index: List[int],
+        hash_flags: List[bool],
         time_bucket_ids: torch.Tensor,
     ) -> torch.Tensor:
         """Embeds a sequence domain by concatenating sideinfo embeddings and projecting to d_model."""
@@ -1728,7 +1748,10 @@ class PCVRHyFormer(nn.Module):
                 emb_list.append(seq.new_zeros(B, L, self.emb_dim, dtype=torch.float))
             else:
                 emb = sideinfo_embs[real_idx]
-                e = emb(seq[:, i, :])  # (B, L, emb_dim)
+                ids = seq[:, i, :]
+                if hash_flags[i]:
+                    ids = torch.where(ids > 0, torch.remainder(ids, self.seq_hash_buckets) + 1, ids)
+                e = emb(ids)  # (B, L, emb_dim)
                 if is_id[i] and self.training:
                     e = self.seq_id_emb_dropout(e)
                 emb_list.append(e)
@@ -1912,6 +1935,7 @@ class PCVRHyFormer(nn.Module):
                 inputs.seq_data[domain],
                 self._seq_embs[domain], self._seq_proj[domain],
                 self._seq_is_id[domain], self._seq_emb_index[domain],
+                self._seq_hash_flags[domain],
                 inputs.seq_time_buckets[domain])
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
@@ -1964,6 +1988,7 @@ class PCVRHyFormer(nn.Module):
                 inputs.seq_data[domain],
                 self._seq_embs[domain], self._seq_proj[domain],
                 self._seq_is_id[domain], self._seq_emb_index[domain],
+                self._seq_hash_flags[domain],
                 inputs.seq_time_buckets[domain])
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])

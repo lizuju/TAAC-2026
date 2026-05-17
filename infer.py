@@ -65,6 +65,8 @@ _FALLBACK_MODEL_CFG = {
     'rope_base': 10000.0,
     'emb_skip_threshold': 0,
     'seq_id_threshold': 10000,
+    'use_seq_hash_embeddings': False,
+    'seq_hash_buckets': 262144,
     'use_global_time_features': False,
     'global_time_scale': 1.0,
     'use_global_day_bucket': False,
