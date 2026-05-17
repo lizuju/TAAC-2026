@@ -38,20 +38,6 @@ def build_feature_specs(
     return specs
 
 
-def build_feature_specs_with_fid(
-    schema: FeatureSchema,
-    per_position_vocab_sizes: List[int],
-) -> List[Tuple[int, int, int, int]]:
-    """Build ``[(fid, vocab_size, offset, length), ...]`` for modules that
-    need to align dense columns back to their original integer feature ids.
-    """
-    specs: List[Tuple[int, int, int, int]] = []
-    for fid, offset, length in schema.entries:
-        vs = max(per_position_vocab_sizes[offset:offset + length])
-        specs.append((fid, vs, offset, length))
-    return specs
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="PCVRHyFormer Training")
 
@@ -70,19 +56,11 @@ def parse_args() -> argparse.Namespace:
                         help='Batch size for both training and validation')
     parser.add_argument('--lr', type=float, default=1e-4,
                         help='Learning rate for dense parameters (AdamW)')
-    parser.add_argument('--lr_schedule', type=str, default='constant',
-                        choices=['constant', 'warmup_cosine'],
-                        help='Learning-rate schedule. constant preserves the '
-                             'old fixed-lr behavior; warmup_cosine linearly '
-                             'warms up then cosine-decays the lr.')
-    parser.add_argument('--lr_warmup_epochs', type=float, default=0.0,
-                        help='Warmup length in epochs for warmup_cosine.')
-    parser.add_argument('--lr_decay_epochs', type=float, default=0.0,
-                        help='Cosine decay horizon in epochs. 0 means use '
-                             '--num_epochs.')
-    parser.add_argument('--min_lr_ratio', type=float, default=0.1,
-                        help='Final lr as a fraction of the base lr for '
-                             'warmup_cosine.')
+    parser.add_argument('--lr_scheduler', type=str, default='none',
+                        choices=['none', 'cosine'],
+                        help='Dense AdamW learning-rate scheduler')
+    parser.add_argument('--lr_warmup_ratio', type=float, default=0.0,
+                        help='Warmup ratio for dense AdamW scheduler')
     parser.add_argument('--num_epochs', type=int, default=999,
                         help='Maximum number of training epochs '
                              '(typically terminated earlier by early stopping)')
@@ -102,17 +80,9 @@ def parse_args() -> argparse.Namespace:
                         help='Shuffle buffer size, in units of batches. '
                              'Lower values reduce memory usage.')
     parser.add_argument('--train_ratio', type=float, default=1.0,
-                        help='Fraction of training Row Groups to use. '
-                             'file_order takes the first N%; time_order takes '
-                             'the latest N% before validation.')
+                        help='Fraction of training Row Groups to use (takes the first N%)')
     parser.add_argument('--valid_ratio', type=float, default=0.1,
                         help='Fraction of all Row Groups used for validation (takes the tail)')
-    parser.add_argument('--split_strategy', type=str, default='file_order',
-                        choices=['file_order', 'time_order'],
-                        help='Train/valid Row Group split strategy: '
-                             'file_order = existing file-order tail split; '
-                             'time_order = sort Row Groups by timestamp range '
-                             'and validate on the latest Row Groups')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
                         help='Run validation every N steps '
                              '(0 = only at the end of each epoch)')
@@ -164,42 +134,57 @@ def parse_args() -> argparse.Namespace:
                              'full = token mixing + per-token FFN (requires d_model divisible by T), '
                              'ffn_only = per-token FFN only, '
                              'none = identity passthrough')
-    parser.add_argument('--query_mixer_type', type=str, default='rankmixer',
-                        choices=['rankmixer', 'self_attention'],
-                        help='Mixer used for decoded query tokens plus NS tokens. '
-                             'rankmixer = original RankMixerBlock; '
-                             'self_attention = small self-attention mixer over the same short token list')
     parser.add_argument('--use_rope', action='store_true', default=False,
                         help='Enable RoPE positional encoding in sequence attention')
     parser.add_argument('--rope_base', type=float, default=10000.0,
                         help='RoPE base frequency (default 10000)')
     parser.add_argument('--use_global_time_features', action='store_true', default=False,
                         help='Add cyclic global timestamp features to the final representation')
+    parser.add_argument('--global_time_scale', type=float, default=1.0,
+                        help='Scale applied to cyclic global timestamp features')
     parser.add_argument('--use_global_day_bucket', action='store_true', default=False,
                         help='Add a coarse absolute day bucket embedding from timestamp')
-    parser.add_argument('--use_expert_head', action='store_true', default=False,
-                        help='Replace the final classifier with a 2-expert gated MLP head')
+    parser.add_argument('--use_global_seq_len_features', action='store_true', default=False,
+                        help='Add per-domain sequence length features to the final representation')
     parser.add_argument('--use_dense_group_projector', action='store_true', default=False,
-                        help='Project schema-aware user_dense groups separately, '
-                             'then gate-merge them back into one dense NS token')
+                        help='Project semantic user dense groups before merging to one dense token')
+    parser.add_argument('--use_dense_stat_log1p', action='store_true', default=False,
+                        help='Apply log1p compression to positive user dense statistic features 62-66')
     parser.add_argument('--use_missing_indicators', action='store_true', default=False,
-                        help='Add zero-init residual projections for user/item int '
-                             'and user dense missing indicators')
-    parser.add_argument('--use_aligned_int_dense', action='store_true', default=False,
-                        help='Legacy alias for --use_int_dense_pair_mlp')
-    parser.add_argument('--use_int_dense_pair_mlp', action='store_true', default=False,
-                        help='Add zero-init residual pair-MLP fusion for aligned '
-                             'user_int/user_dense fids 62-66 into the user dense token')
-    parser.add_argument('--use_int_dense_pair_token', action='store_true', default=False,
-                        help='Append one extra NS token from pair-MLP fusion of '
-                             'aligned user_int/user_dense fids 62-66. This changes '
-                             'num_ns and may require rank_mixer_mode=ffn_only or '
-                             'different NS-token counts.')
-    parser.add_argument('--use_positionwise_89_91_fusion', action='store_true', default=False,
-                        help='Append one extra NS token from position-wise fusion of '
-                             'aligned signed user_int/user_dense fids 89-91. This '
-                             'changes num_ns and may require rank_mixer_mode=ffn_only '
-                             'or different NS-token counts.')
+                        help='Add explicit missing-value indicator projections to existing tokens')
+    parser.add_argument('--use_seq_recency_gate', action='store_true', default=False,
+                        help='Add a zero-init residual gate from sequence time buckets to sequence tokens')
+    parser.add_argument('--use_seq_position_embedding', action='store_true', default=False,
+                        help='Add learnable sequence position embeddings to sequence tokens')
+    parser.add_argument('--use_seq_position_gate', action='store_true', default=False,
+                        help='Add a zero-init residual gate from sequence position only')
+    parser.add_argument('--use_seq_content_time_pos_gate', action='store_true', default=False,
+                        help='Add a zero-init residual gate from sequence content + time + position')
+    parser.add_argument('--seq_position_max_len', type=int, default=4096,
+                        help='Maximum sequence position id for content-time-position gate')
+    parser.add_argument('--seq_position_bucket_mode', type=str, default='none',
+                        choices=['none', 'log2'],
+                        help='Position id bucketing for sequence position features')
+    parser.add_argument('--use_hstu_u_gate', action='store_true', default=False,
+                        help='Use HSTU-style SiLU U gate on attention outputs instead of sigmoid query gate')
+    parser.add_argument('--use_rankmixer_token_gate', action='store_true', default=False,
+                        help='Add a zero-init U-style gate to decoded query + NS tokens before RankMixer')
+    parser.add_argument('--use_final_ns_residual', action='store_true', default=False,
+                        help='Add zero-init residual from final NS tokens to final representation')
+    parser.add_argument('--use_target_din_branch', action='store_true', default=False,
+                        help='Add zero-init DIN-style item-targeted sequence pooling branch')
+
+    # Runtime performance controls.
+    parser.add_argument('--use_amp', action='store_true', default=False,
+                        help='Enable CUDA autocast mixed precision for training')
+    parser.add_argument('--amp_dtype', type=str, default='bf16',
+                        choices=['bf16', 'fp16'],
+                        help='AMP dtype. bf16 is usually more stable for CTR models.')
+    parser.add_argument('--use_compile', action='store_true', default=False,
+                        help='Use torch.compile for model forward during training')
+    parser.add_argument('--compile_mode', type=str, default='default',
+                        choices=['default', 'reduce-overhead', 'max-autotune'],
+                        help='torch.compile mode')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -312,7 +297,6 @@ def main() -> None:
         batch_size=args.batch_size,
         valid_ratio=args.valid_ratio,
         train_ratio=args.train_ratio,
-        split_strategy=args.split_strategy,
         num_workers=args.num_workers,
         buffer_batches=args.buffer_batches,
         seed=args.seed,
@@ -338,8 +322,6 @@ def main() -> None:
     # ---- Build model ----
     user_int_feature_specs = build_feature_specs(
         pcvr_dataset.user_int_schema, pcvr_dataset.user_int_vocab_sizes)
-    user_int_feature_specs_with_fid = build_feature_specs_with_fid(
-        pcvr_dataset.user_int_schema, pcvr_dataset.user_int_vocab_sizes)
     item_int_feature_specs = build_feature_specs(
         pcvr_dataset.item_int_schema, pcvr_dataset.item_int_vocab_sizes)
 
@@ -348,11 +330,10 @@ def main() -> None:
         "item_int_feature_specs": item_int_feature_specs,
         "user_dense_dim": pcvr_dataset.user_dense_schema.total_dim,
         "item_dense_dim": pcvr_dataset.item_dense_schema.total_dim,
+        "user_dense_feature_specs": list(pcvr_dataset.user_dense_schema.entries),
         "seq_vocab_sizes": pcvr_dataset.seq_domain_vocab_sizes,
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
-        "user_dense_feature_specs": pcvr_dataset.user_dense_schema.entries,
-        "user_int_feature_specs_with_fid": user_int_feature_specs_with_fid,
         "d_model": args.d_model,
         "emb_dim": args.emb_dim,
         "num_queries": args.num_queries,
@@ -366,20 +347,27 @@ def main() -> None:
         "action_num": args.action_num,
         "num_time_buckets": NUM_TIME_BUCKETS if args.use_time_buckets else 0,
         "rank_mixer_mode": args.rank_mixer_mode,
-        "query_mixer_type": args.query_mixer_type,
         "use_rope": args.use_rope,
         "rope_base": args.rope_base,
         "emb_skip_threshold": args.emb_skip_threshold,
         "seq_id_threshold": args.seq_id_threshold,
         "use_global_time_features": args.use_global_time_features,
+        "global_time_scale": args.global_time_scale,
         "use_global_day_bucket": args.use_global_day_bucket,
-        "use_expert_head": args.use_expert_head,
+        "use_global_seq_len_features": args.use_global_seq_len_features,
         "use_dense_group_projector": args.use_dense_group_projector,
+        "use_dense_stat_log1p": args.use_dense_stat_log1p,
         "use_missing_indicators": args.use_missing_indicators,
-        "use_aligned_int_dense": args.use_aligned_int_dense,
-        "use_int_dense_pair_mlp": args.use_int_dense_pair_mlp,
-        "use_int_dense_pair_token": args.use_int_dense_pair_token,
-        "use_positionwise_89_91_fusion": args.use_positionwise_89_91_fusion,
+        "use_seq_recency_gate": args.use_seq_recency_gate,
+        "use_seq_position_embedding": args.use_seq_position_embedding,
+        "use_seq_position_gate": args.use_seq_position_gate,
+        "use_seq_content_time_pos_gate": args.use_seq_content_time_pos_gate,
+        "seq_position_max_len": args.seq_position_max_len,
+        "seq_position_bucket_mode": args.seq_position_bucket_mode,
+        "use_hstu_u_gate": args.use_hstu_u_gate,
+        "use_rankmixer_token_gate": args.use_rankmixer_token_gate,
+        "use_final_ns_residual": args.use_final_ns_residual,
+        "use_target_din_branch": args.use_target_din_branch,
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
@@ -415,10 +403,6 @@ def main() -> None:
         train_loader=train_loader,
         valid_loader=valid_loader,
         lr=args.lr,
-        lr_schedule=args.lr_schedule,
-        lr_warmup_epochs=args.lr_warmup_epochs,
-        lr_decay_epochs=args.lr_decay_epochs,
-        min_lr_ratio=args.min_lr_ratio,
         num_epochs=args.num_epochs,
         device=args.device,
         save_dir=args.ckpt_dir,
@@ -426,6 +410,8 @@ def main() -> None:
         loss_type=args.loss_type,
         focal_alpha=args.focal_alpha,
         focal_gamma=args.focal_gamma,
+        lr_scheduler=args.lr_scheduler,
+        lr_warmup_ratio=args.lr_warmup_ratio,
         sparse_lr=args.sparse_lr,
         sparse_weight_decay=args.sparse_weight_decay,
         reinit_sparse_after_epoch=args.reinit_sparse_after_epoch,
@@ -436,6 +422,10 @@ def main() -> None:
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
         train_config=vars(args),
+        use_amp=args.use_amp,
+        amp_dtype=args.amp_dtype,
+        use_compile=args.use_compile,
+        compile_mode=args.compile_mode,
     )
 
     trainer.train()

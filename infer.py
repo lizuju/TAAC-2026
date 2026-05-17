@@ -15,6 +15,10 @@ Environment variables:
                        sub-directory containing ``model.pt`` / ``train_config.json``).
     EVAL_DATA_PATH     Test data directory (*.parquet + schema.json).
     EVAL_RESULT_PATH   Directory for the generated ``predictions.json``.
+    EVAL_USE_AMP       Optional override for inference AMP (1/0). Defaults to
+                       train_config["use_amp"] when present.
+    EVAL_USE_COMPILE   Optional override for torch.compile (1/0). Defaults to
+                       train_config["use_compile"] when present.
 """
 
 import os
@@ -61,20 +65,27 @@ _FALLBACK_MODEL_CFG = {
     'action_num': 1,
     'num_time_buckets': NUM_TIME_BUCKETS,
     'rank_mixer_mode': 'full',
-    'query_mixer_type': 'rankmixer',
     'use_rope': False,
     'rope_base': 10000.0,
     'emb_skip_threshold': 0,
     'seq_id_threshold': 10000,
     'use_global_time_features': False,
+    'global_time_scale': 1.0,
     'use_global_day_bucket': False,
-    'use_expert_head': False,
+    'use_global_seq_len_features': False,
     'use_dense_group_projector': False,
+    'use_dense_stat_log1p': False,
     'use_missing_indicators': False,
-    'use_aligned_int_dense': False,
-    'use_int_dense_pair_mlp': False,
-    'use_int_dense_pair_token': False,
-    'use_positionwise_89_91_fusion': False,
+    'use_seq_recency_gate': False,
+    'use_seq_position_embedding': False,
+    'use_seq_position_gate': False,
+    'use_seq_content_time_pos_gate': False,
+    'seq_position_max_len': 4096,
+    'seq_position_bucket_mode': 'none',
+    'use_hstu_u_gate': False,
+    'use_rankmixer_token_gate': False,
+    'use_final_ns_residual': False,
+    'use_target_din_branch': False,
     'ns_tokenizer_type': 'rankmixer',
     'user_ns_tokens': 0,
     'item_ns_tokens': 0,
@@ -104,20 +115,6 @@ def build_feature_specs(
     return specs
 
 
-def build_feature_specs_with_fid(
-    schema: FeatureSchema,
-    per_position_vocab_sizes: List[int],
-) -> List[Tuple[int, int, int, int]]:
-    """Build ``[(fid, vocab_size, offset, length), ...]`` for model pieces
-    that need the original feature id alongside vocab and tensor offsets.
-    """
-    specs: List[Tuple[int, int, int, int]] = []
-    for fid, offset, length in schema.entries:
-        vs = max(per_position_vocab_sizes[offset:offset + length])
-        specs.append((fid, vs, offset, length))
-    return specs
-
-
 def _parse_seq_max_lens(sml_str: str) -> Dict[str, int]:
     """Parse a string like ``'seq_a:256,seq_b:256,...'`` into a dict."""
     seq_max_lens: Dict[str, int] = {}
@@ -144,6 +141,17 @@ def load_train_config(model_dir: str) -> Dict[str, Any]:
         f"falling back to hardcoded defaults. "
         f"Shape mismatch may occur if training used non-default hyperparameters.")
     return {}
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {'1', 'true', 'yes', 'y', 'on'}
+
+
+def _amp_dtype(dtype_name: str) -> torch.dtype:
+    return torch.float16 if dtype_name == 'fp16' else torch.bfloat16
 
 
 def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
@@ -241,8 +249,6 @@ def build_model(
     # Feature specs.
     user_int_feature_specs = build_feature_specs(
         dataset.user_int_schema, dataset.user_int_vocab_sizes)
-    user_int_feature_specs_with_fid = build_feature_specs_with_fid(
-        dataset.user_int_schema, dataset.user_int_vocab_sizes)
     item_int_feature_specs = build_feature_specs(
         dataset.item_int_schema, dataset.item_int_vocab_sizes)
 
@@ -252,11 +258,10 @@ def build_model(
         item_int_feature_specs=item_int_feature_specs,
         user_dense_dim=dataset.user_dense_schema.total_dim,
         item_dense_dim=dataset.item_dense_schema.total_dim,
+        user_dense_feature_specs=list(dataset.user_dense_schema.entries),
         seq_vocab_sizes=dataset.seq_domain_vocab_sizes,
         user_ns_groups=user_ns_groups,
         item_ns_groups=item_ns_groups,
-        user_dense_feature_specs=dataset.user_dense_schema.entries,
-        user_int_feature_specs_with_fid=user_int_feature_specs_with_fid,
         **model_cfg,
     ).to(device)
 
@@ -325,9 +330,9 @@ def _batch_to_model_input(
         item_int_feats=device_batch['item_int_feats'],
         user_dense_feats=device_batch['user_dense_feats'],
         item_dense_feats=device_batch['item_dense_feats'],
-        user_int_missing_feats=device_batch.get('user_int_missing_feats'),
-        item_int_missing_feats=device_batch.get('item_int_missing_feats'),
-        user_dense_missing_feats=device_batch.get('user_dense_missing_feats'),
+        user_int_missing_feats=device_batch['user_int_missing_feats'],
+        item_int_missing_feats=device_batch['item_int_missing_feats'],
+        user_dense_missing_feats=device_batch['user_dense_missing_feats'],
         timestamp=device_batch['timestamp'],
         seq_data=seq_data,
         seq_lens=seq_lens,
@@ -413,6 +418,29 @@ def main() -> None:
     model.eval()
     logging.info("Model loaded successfully")
 
+    infer_amp = _env_flag('EVAL_USE_AMP', bool(train_config.get('use_amp', False)))
+    infer_amp = bool(infer_amp and device == 'cuda')
+    amp_dtype_name = os.environ.get('EVAL_AMP_DTYPE', train_config.get('amp_dtype', 'bf16'))
+    if amp_dtype_name not in {'bf16', 'fp16'}:
+        logging.warning(f"Unknown amp dtype {amp_dtype_name!r}; falling back to bf16")
+        amp_dtype_name = 'bf16'
+
+    infer_compile = _env_flag('EVAL_USE_COMPILE', bool(train_config.get('use_compile', False)))
+    compile_mode = os.environ.get('EVAL_COMPILE_MODE', train_config.get('compile_mode', 'reduce-overhead'))
+    forward_model = model
+    if infer_compile:
+        if hasattr(torch, 'compile'):
+            mode = None if compile_mode == 'default' else compile_mode
+            forward_model = torch.compile(model, mode=mode)
+            logging.info(f"torch.compile enabled for inference forward, mode={compile_mode}")
+        else:
+            infer_compile = False
+            logging.warning("torch.compile requested but unavailable; continuing without compile")
+    if infer_amp:
+        logging.info(f"AMP enabled for inference: dtype={amp_dtype_name}")
+    elif _env_flag('EVAL_USE_AMP', bool(train_config.get('use_amp', False))):
+        logging.warning("AMP requested for inference but CUDA is unavailable; disabled")
+
     test_loader = DataLoader(
         test_dataset,
         batch_size=None,
@@ -430,9 +458,17 @@ def main() -> None:
             model_input = _batch_to_model_input(batch, device)
             user_ids = batch.get('user_id', [])
 
-            logits, _ = model.predict(model_input)
+            with torch.autocast(
+                device_type='cuda',
+                dtype=_amp_dtype(amp_dtype_name),
+                enabled=infer_amp,
+            ):
+                if infer_compile:
+                    logits = forward_model(model_input)
+                else:
+                    logits, _ = model.predict(model_input)
             logits = logits.squeeze(-1)
-            probs = torch.sigmoid(logits).cpu().numpy()
+            probs = torch.sigmoid(logits.float()).cpu().numpy()
             all_probs.extend(probs.tolist())
             all_user_ids.extend(user_ids)
 

@@ -13,9 +13,9 @@ class ModelInput(NamedTuple):
     item_int_feats: torch.Tensor
     user_dense_feats: torch.Tensor
     item_dense_feats: torch.Tensor
-    user_int_missing_feats: Optional[torch.Tensor]
-    item_int_missing_feats: Optional[torch.Tensor]
-    user_dense_missing_feats: Optional[torch.Tensor]
+    user_int_missing_feats: torch.Tensor
+    item_int_missing_feats: torch.Tensor
+    user_dense_missing_feats: torch.Tensor
     timestamp: torch.Tensor
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
@@ -132,12 +132,14 @@ class RoPEMultiheadAttention(nn.Module):
         num_heads: int,
         dropout: float = 0.0,
         rope_on_q: bool = True,
+        use_hstu_u_gate: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = d_model
         self.num_heads = num_heads
         self.head_dim = d_model // num_heads
         self.rope_on_q = rope_on_q
+        self.use_hstu_u_gate = use_hstu_u_gate
         self.dropout = dropout
 
         assert d_model % num_heads == 0, "d_model must be divisible by num_heads"
@@ -146,10 +148,16 @@ class RoPEMultiheadAttention(nn.Module):
         self.W_k = nn.Linear(d_model, d_model)
         self.W_v = nn.Linear(d_model, d_model)
         self.W_o = nn.Linear(d_model, d_model)
-        self.W_g = nn.Linear(d_model, d_model)
 
-        nn.init.zeros_(self.W_g.weight)
-        nn.init.constant_(self.W_g.bias, 1.0)
+        if use_hstu_u_gate:
+            self.attn_norm = nn.LayerNorm(d_model)
+            self.W_u = nn.Linear(d_model, d_model)
+            nn.init.zeros_(self.W_u.weight)
+            nn.init.constant_(self.W_u.bias, 1.0)
+        else:
+            self.W_g = nn.Linear(d_model, d_model)
+            nn.init.zeros_(self.W_g.weight)
+            nn.init.constant_(self.W_g.bias, 1.0)
 
     def forward(
         self,
@@ -238,8 +246,12 @@ class RoPEMultiheadAttention(nn.Module):
 
         # 6. Reshape back and output projection
         out = out.transpose(1, 2).contiguous().view(B, Lq, self.d_model)
-        G = self.W_g(query)
-        out = out * torch.sigmoid(G)
+        if self.use_hstu_u_gate:
+            U = F.silu(self.W_u(query))
+            out = self.attn_norm(out) * U
+        else:
+            G = self.W_g(query)
+            out = out * torch.sigmoid(G)
         out = self.W_o(out)
 
         return out, None
@@ -257,7 +269,8 @@ class CrossAttention(nn.Module):
         d_model: int,
         num_heads: int,
         dropout: float = 0.0,
-        ln_mode: str = 'pre'
+        ln_mode: str = 'pre',
+        use_hstu_u_gate: bool = False,
     ) -> None:
         super().__init__()
         self.ln_mode = ln_mode
@@ -267,6 +280,7 @@ class CrossAttention(nn.Module):
             num_heads=num_heads,
             dropout=dropout,
             rope_on_q=False,
+            use_hstu_u_gate=use_hstu_u_gate,
         )
 
         if ln_mode in ['pre', 'post']:
@@ -416,55 +430,6 @@ class RankMixerBlock(nn.Module):
         return Q_boost
 
 
-class QuerySelfAttentionMixer(nn.Module):
-    """Self-attention replacement for RankMixerBlock on query + NS tokens.
-
-    This module is intentionally used only after per-domain sequence decoding,
-    where the token count is small (decoded query tokens + NS tokens). It does
-    not attend over the original long behavior sequences.
-    """
-
-    def __init__(
-        self,
-        d_model: int,
-        num_heads: int,
-        hidden_mult: int = 4,
-        dropout: float = 0.0,
-    ) -> None:
-        super().__init__()
-        self.norm1 = nn.LayerNorm(d_model)
-        self.attn = RoPEMultiheadAttention(
-            d_model=d_model,
-            num_heads=num_heads,
-            dropout=dropout,
-            rope_on_q=False,
-        )
-        self.norm2 = nn.LayerNorm(d_model)
-        self.ffn = nn.Sequential(
-            nn.Linear(d_model, d_model * hidden_mult),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(d_model * hidden_mult, d_model),
-            nn.Dropout(dropout),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        residual = x
-        x_norm = self.norm1(x)
-        attn_out, _ = self.attn(
-            query=x_norm,
-            key=x_norm,
-            value=x_norm,
-        )
-        x = residual + attn_out
-
-        residual = x
-        x = self.norm2(x)
-        x = self.ffn(x)
-        x = residual + x
-        return x
-
-
 class MultiSeqQueryGenerator(nn.Module):
     """Multi-sequence query generation module.
 
@@ -605,7 +570,8 @@ class TransformerEncoder(nn.Module):
         d_model: int,
         num_heads: int,
         hidden_mult: int = 4,
-        dropout: float = 0.0
+        dropout: float = 0.0,
+        use_hstu_u_gate: bool = False,
     ) -> None:
         super().__init__()
         self.norm1 = nn.LayerNorm(d_model)
@@ -616,6 +582,7 @@ class TransformerEncoder(nn.Module):
             num_heads=num_heads,
             dropout=dropout,
             rope_on_q=True,
+            use_hstu_u_gate=use_hstu_u_gate,
         )
 
         hidden_dim = d_model * hidden_mult
@@ -689,7 +656,8 @@ class LongerEncoder(nn.Module):
         top_k: int = 50,
         hidden_mult: int = 4,
         dropout: float = 0.0,
-        causal: bool = False
+        causal: bool = False,
+        use_hstu_u_gate: bool = False,
     ) -> None:
         super().__init__()
         self.top_k = top_k
@@ -705,6 +673,7 @@ class LongerEncoder(nn.Module):
             num_heads=num_heads,
             dropout=dropout,
             rope_on_q=True,
+            use_hstu_u_gate=use_hstu_u_gate,
         )
 
         # FFN (Pre-LN + residual)
@@ -868,7 +837,8 @@ def create_sequence_encoder(
     hidden_mult: int = 4,
     dropout: float = 0.0,
     top_k: int = 50,
-    causal: bool = False
+    causal: bool = False,
+    use_hstu_u_gate: bool = False,
 ) -> nn.Module:
     """Creates a sequence encoder of the specified type.
 
@@ -888,9 +858,12 @@ def create_sequence_encoder(
     if encoder_type == 'swiglu':
         return SwiGLUEncoder(d_model, hidden_mult, dropout)
     elif encoder_type == 'transformer':
-        return TransformerEncoder(d_model, num_heads, hidden_mult, dropout)
+        return TransformerEncoder(
+            d_model, num_heads, hidden_mult, dropout, use_hstu_u_gate)
     elif encoder_type == 'longer':
-        return LongerEncoder(d_model, num_heads, top_k, hidden_mult, dropout, causal)
+        return LongerEncoder(
+            d_model, num_heads, top_k, hidden_mult, dropout, causal,
+            use_hstu_u_gate)
     else:
         raise ValueError(f"Unknown encoder type: {encoder_type}")
 
@@ -921,13 +894,14 @@ class MultiSeqHyFormerBlock(nn.Module):
         top_k: int = 50,
         causal: bool = False,
         rank_mixer_mode: str = 'full',
-        query_mixer_type: str = 'rankmixer',
+        use_hstu_u_gate: bool = False,
+        use_rankmixer_token_gate: bool = False,
     ) -> None:
         super().__init__()
         self.num_sequences = num_sequences
         self.num_queries = num_queries
         self.num_ns = num_ns
-        self.query_mixer_type = query_mixer_type
+        self.use_rankmixer_token_gate = use_rankmixer_token_gate
 
         # Independent sequence encoder per sequence
         self.seq_encoders = nn.ModuleList([
@@ -938,7 +912,8 @@ class MultiSeqHyFormerBlock(nn.Module):
                 hidden_mult=hidden_mult,
                 dropout=dropout,
                 top_k=top_k,
-                causal=causal
+                causal=causal,
+                use_hstu_u_gate=use_hstu_u_gate,
             )
             for _ in range(num_sequences)
         ])
@@ -949,30 +924,28 @@ class MultiSeqHyFormerBlock(nn.Module):
                 d_model=d_model,
                 num_heads=num_heads,
                 dropout=dropout,
-                ln_mode='pre'
+                ln_mode='pre',
+                use_hstu_u_gate=use_hstu_u_gate,
             )
             for _ in range(num_sequences)
         ])
 
-        # Query/NS mixer: input token count = Nq * S + Nns
+        if use_rankmixer_token_gate:
+            self.rankmixer_token_gate_norm = nn.LayerNorm(d_model)
+            self.rankmixer_token_gate = nn.Linear(d_model, d_model)
+            self.rankmixer_token_gate_scale = nn.Parameter(torch.tensor(0.0))
+            nn.init.zeros_(self.rankmixer_token_gate.weight)
+            nn.init.constant_(self.rankmixer_token_gate.bias, 1.0)
+
+        # RankMixer: input token count = Nq * S + Nns
         n_total = num_queries * num_sequences + num_ns
-        if query_mixer_type == 'rankmixer':
-            self.mixer = RankMixerBlock(
-                d_model=d_model,
-                n_total=n_total,
-                hidden_mult=hidden_mult,
-                dropout=dropout,
-                mode=rank_mixer_mode
-            )
-        elif query_mixer_type == 'self_attention':
-            self.mixer = QuerySelfAttentionMixer(
-                d_model=d_model,
-                num_heads=num_heads,
-                hidden_mult=hidden_mult,
-                dropout=dropout,
-            )
-        else:
-            raise ValueError(f"Unknown query_mixer_type: {query_mixer_type}")
+        self.mixer = RankMixerBlock(
+            d_model=d_model,
+            n_total=n_total,
+            hidden_mult=hidden_mult,
+            dropout=dropout,
+            mode=rank_mixer_mode
+        )
 
     def forward(
         self,
@@ -1030,6 +1003,10 @@ class MultiSeqHyFormerBlock(nn.Module):
 
         # 3. Token Fusion: concatenate all decoded_q + ns_tokens
         combined = torch.cat(decoded_qs + [ns_tokens], dim=1)  # (B, Nq*S + Nns, D)
+        if self.use_rankmixer_token_gate:
+            gate = F.silu(self.rankmixer_token_gate(
+                self.rankmixer_token_gate_norm(combined)))
+            combined = combined + self.rankmixer_token_gate_scale * gate * combined
 
         # 4. Query Boosting
         boosted = self.mixer(combined)  # (B, Nq*S + Nns, D)
@@ -1254,336 +1231,219 @@ class RankMixerNSTokenizer(nn.Module):
         return torch.cat(tokens, dim=1)  # (B, num_ns_tokens, d_model)
 
 
-class PairEncoder(nn.Module):
-    """Encode (entity_id, dense_value) pairs using MLP-based feature crossing.
-
-    This module captures the joint representation of an entity ID and its
-    associated statistics/dense value, treating them as a semantic unit.
-
-    Args:
-        pair_dim: Input dimension (entity embedding dim + scaled dense dim).
-        d_model: Output dimension.
-        hidden_dim: Hidden dimension in the MLP. If None, defaults to d_model.
-    """
-
-    def __init__(
-        self,
-        pair_dim: int,
-        d_model: int,
-        hidden_dim: Optional[int] = None,
-    ) -> None:
-        super().__init__()
-        if hidden_dim is None:
-            hidden_dim = d_model
-
-        self.mlp = nn.Sequential(
-            nn.Linear(pair_dim, hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, d_model),
-        )
-        self.norm = nn.LayerNorm(d_model)
-
-    def forward(self, pair_vec: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            pair_vec: (B, pair_dim) - concatenated entity_emb and dense_value.
-
-        Returns:
-            (B, d_model) - pair representation.
-        """
-        x = self.mlp(pair_vec)  # (B, d_model)
-        return self.norm(x)
-
-
 class DenseGroupProjector(nn.Module):
-    """Project heterogeneous dense feature groups before merging them.
-
-    The dataset provides all user dense columns as one concatenated vector. This
-    module recovers schema-aware slices, projects each group independently, and
-    returns one merged token so the outer NS token count stays unchanged.
-    """
+    GROUP_FIDS = (
+        (61,),
+        (87,),
+        (62, 63, 64, 65, 66),
+        (89, 90, 91),
+    )
 
     def __init__(
         self,
-        feature_specs: List[Tuple[int, int, int]],
-        total_dim: int,
+        dense_feature_specs: List[Tuple[int, int, int]],
+        input_dim: int,
         d_model: int,
     ) -> None:
         super().__init__()
-        self.total_dim = total_dim
-        self.d_model = d_model
-
-        self.group_specs = self._build_user_dense_groups(feature_specs)
-        if not self.group_specs:
-            self.fallback_proj = nn.Sequential(
-                nn.Linear(total_dim, d_model),
+        spec_by_fid = {
+            fid: (offset, length)
+            for fid, offset, length in dense_feature_specs
+        }
+        self.groups = []
+        self.projectors = nn.ModuleList()
+        for group_fids in self.GROUP_FIDS:
+            entries = [
+                spec_by_fid[fid]
+                for fid in group_fids
+                if fid in spec_by_fid
+            ]
+            if not entries:
+                continue
+            self.groups.append(entries)
+            group_dim = sum(length for _, length in entries)
+            self.projectors.append(nn.Sequential(
+                nn.Linear(group_dim, d_model),
                 nn.LayerNorm(d_model),
-            )
-            self.group_projs = nn.ModuleList()
-            self.group_gate = None
-            logging.warning(
-                "DenseGroupProjector received no valid dense groups; "
-                "falling back to a single dense projection.")
-            return
-
-        self.fallback_proj = None
-        self.group_projs = nn.ModuleList([
-            self._make_group_proj(sum(length for _, _, length in group), d_model)
-            for group in self.group_specs
-        ])
-        self.group_gate = nn.Linear(d_model, 1)
-        # Start as a uniform merge across dense groups; the gate can specialize
-        # after the group projectors learn useful representations.
-        nn.init.zeros_(self.group_gate.weight)
-        nn.init.zeros_(self.group_gate.bias)
-
-        group_desc = [
-            {
-                'fids': [fid for fid, _, _ in group],
-                'dim': sum(length for _, _, length in group),
-            }
-            for group in self.group_specs
-        ]
-        logging.info(f"DenseGroupProjector user_dense groups: {group_desc}")
-
-    @staticmethod
-    def _make_group_proj(group_dim: int, d_model: int) -> nn.Module:
-        return nn.Sequential(
-            nn.Linear(group_dim, d_model),
-            nn.LayerNorm(d_model),
-        )
-
-    @staticmethod
-    def _build_user_dense_groups(
-        feature_specs: List[Tuple[int, int, int]]
-    ) -> List[List[Tuple[int, int, int]]]:
-        fid_to_spec = {fid: (fid, offset, length) for fid, offset, length in feature_specs}
-        group_fids = [
-            [61],
-            [87],
-            [62, 63, 64, 65, 66],
-            [89, 90, 91],
-        ]
-
-        groups: List[List[Tuple[int, int, int]]] = []
-        used = set()
-        for fids in group_fids:
-            group = []
-            for fid in fids:
-                spec = fid_to_spec.get(fid)
-                if spec is not None:
-                    group.append(spec)
-                    used.add(fid)
-            if group:
-                groups.append(group)
-
-        # Keep this safe for future schemas: unseen dense columns are not
-        # dropped; they become one additional group.
-        leftovers = [
-            (fid, offset, length)
-            for fid, offset, length in feature_specs
-            if fid not in used
-        ]
-        if leftovers:
-            groups.append(leftovers)
-
-        return groups
+            ))
+        if not self.groups:
+            self.groups.append([(0, input_dim)])
+            self.projectors.append(nn.Sequential(
+                nn.Linear(input_dim, d_model),
+                nn.LayerNorm(d_model),
+            ))
+        self.gate = nn.Linear(d_model, 1)
 
     def forward(self, dense_feats: torch.Tensor) -> torch.Tensor:
-        """Forward pass of DenseGroupProjector.
-        
-        Args:
-            dense_feats: (B, total_dense_dim) - flattened dense features
-        
-        Returns:
-            (B, d_model) - merged group representation
-        """
-        if self.fallback_proj is not None:
-            return self.fallback_proj(dense_feats)
-
-        tokens = []
-        for group, proj in zip(self.group_specs, self.group_projs):
-            # Collect dense slices for this group
-            slices = [
+        group_tokens = []
+        for entries, projector in zip(self.groups, self.projectors):
+            parts = [
                 dense_feats[:, offset:offset + length]
-                for _, offset, length in group
+                for offset, length in entries
             ]
-            group_x = torch.cat(slices, dim=-1)
-            tokens.append(proj(group_x))
-
-        group_tokens = torch.stack(tokens, dim=1)  # (B, G, D)
-        if group_tokens.shape[1] == 1:
-            merged = group_tokens[:, 0, :]
-        else:
-            weights = torch.softmax(self.group_gate(group_tokens), dim=1)
-            merged = (group_tokens * weights).sum(dim=1)
-
-        return merged
+            group_input = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+            group_tokens.append(projector(group_input))
+        stacked = torch.stack(group_tokens, dim=1)
+        weights = torch.softmax(self.gate(stacked), dim=1)
+        return (stacked * weights).sum(dim=1)
 
 
-class IntDensePairMLPProjector(nn.Module):
-    """Encode aligned user_int/user_dense pairs with position-wise MLP fusion.
+def _make_seq_position_ids(
+    token_emb: torch.Tensor,
+    time_bucket_ids: torch.Tensor,
+    max_position: int,
+    bucket_mode: str = 'none',
+) -> torch.Tensor:
+    """Build sequence position ids, with optional coarse log2 bucketing.
 
-    Each aligned element is represented as ``MLP([Embedding(id), dense_value])``
-    before masked pooling. This treats the dense value as a feature attached to
-    the ID, not as a pooling weight.
+    Raw positions are 1-based because 0 is reserved for padding. The sequence
+    data is newest-first, so position 1 is the most recent behavior.
     """
-
-    def __init__(
-        self,
-        user_int_feature_specs_with_fid: List[Tuple[int, int, int, int]],
-        user_dense_feature_specs: List[Tuple[int, int, int]],
-        emb_dim: int,
-        d_model: int,
-        target_fids: Tuple[int, ...],
-        dense_transform: str = 'positive_log',
-        emb_skip_threshold: int = 0,
-    ) -> None:
-        super().__init__()
-        self.d_model = d_model
-        self.target_fids = target_fids
-        self.dense_transform = dense_transform
-        int_fid_to_spec = {
-            fid: (vocab_size, offset, length)
-            for fid, vocab_size, offset, length in user_int_feature_specs_with_fid
-        }
-        dense_fid_to_spec = {
-            fid: (offset, length)
-            for fid, offset, length in user_dense_feature_specs
-        }
-
-        self.aligned_fids: List[int] = []
-        self.int_specs: List[Tuple[int, int]] = []
-        self.dense_specs: List[Tuple[int, int]] = []
-        self.embs = nn.ModuleList()
-        self.pair_mlps = nn.ModuleList()
-
-        for fid in self.target_fids:
-            int_spec = int_fid_to_spec.get(fid)
-            dense_spec = dense_fid_to_spec.get(fid)
-            if int_spec is None or dense_spec is None:
-                logging.warning(
-                    f"IntDensePairMLPProjector skip fid={fid}: "
-                    "missing int or dense feature")
-                continue
-
-            vocab_size, int_offset, int_len = int_spec
-            dense_offset, dense_len = dense_spec
-            if int_len != dense_len:
-                logging.warning(
-                    f"IntDensePairMLPProjector skip fid={fid}: "
-                    f"int_len={int_len} != dense_len={dense_len}")
-                continue
-            if int(vocab_size) <= 0:
-                logging.warning(
-                    f"IntDensePairMLPProjector skip fid={fid}: "
-                    f"invalid vocab_size={vocab_size}")
-                continue
-            if emb_skip_threshold > 0 and int(vocab_size) > emb_skip_threshold:
-                logging.info(
-                    f"IntDensePairMLPProjector skip fid={fid}: "
-                    f"vocab_size={vocab_size} > emb_skip_threshold={emb_skip_threshold}")
-                continue
-
-            emb = nn.Embedding(int(vocab_size) + 1, emb_dim, padding_idx=0)
-            nn.init.xavier_normal_(emb.weight.data)
-            emb.weight.data[0, :] = 0
-            self.embs.append(emb)
-            self.pair_mlps.append(PairEncoder(emb_dim + 1, d_model))
-            self.aligned_fids.append(fid)
-            self.int_specs.append((int_offset, int_len))
-            self.dense_specs.append((dense_offset, dense_len))
-
-        self.num_aligned_fids = len(self.aligned_fids)
-        if self.num_aligned_fids > 0:
-            self.proj = nn.Sequential(
-                nn.Linear(self.num_aligned_fids * d_model, d_model),
-                nn.LayerNorm(d_model),
-                nn.SiLU(),
-            )
-            logging.info(
-                f"IntDensePairMLPProjector enabled fids: {self.aligned_fids}, "
-                f"dense_transform={self.dense_transform}")
-        else:
-            self.proj = None
-            logging.warning("IntDensePairMLPProjector found no usable aligned fids")
-
-    def _transform_dense(self, values: torch.Tensor) -> torch.Tensor:
-        values = torch.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
-        if self.dense_transform == 'positive_log':
-            # 62-66 are large non-negative statistics; log1p keeps scale sane.
-            return torch.log1p(torch.clamp(values, min=0.0)) / 16.0
-        if self.dense_transform == 'raw':
-            # 89-91 are small signed aligned values, so preserve sign.
-            return values
-        raise ValueError(f"Unknown dense_transform: {self.dense_transform}")
-
-    def forward(
-        self,
-        user_int_feats: torch.Tensor,
-        user_dense_feats: torch.Tensor,
-    ) -> torch.Tensor:
-        pooled_fids = []
-        for emb, pair_mlp, (int_offset, length), (dense_offset, _) in zip(
-            self.embs, self.pair_mlps, self.int_specs, self.dense_specs
-        ):
-            ids = user_int_feats[:, int_offset:int_offset + length].long()
-            stats = user_dense_feats[:, dense_offset:dense_offset + length]
-            stats = stats.to(device=ids.device, dtype=emb.weight.dtype)
-
-            valid = ids.ne(0)
-            dense_value = self._transform_dense(stats).unsqueeze(-1)
-            pair_vec = torch.cat([emb(ids), dense_value], dim=-1)
-            pair_repr = pair_mlp(pair_vec)
-
-            valid_mask = valid.to(dtype=pair_repr.dtype).unsqueeze(-1)
-            denom = valid_mask.sum(dim=1).clamp(min=1.0)
-            pooled = (pair_repr * valid_mask).sum(dim=1) / denom
-            pooled_fids.append(pooled)
-
-        if not pooled_fids or self.proj is None:
-            return user_dense_feats.new_zeros(
-                user_dense_feats.shape[0], self.d_model, dtype=user_dense_feats.dtype)
-
-        return self.proj(torch.cat(pooled_fids, dim=-1))
+    B, L, _ = token_emb.shape
+    pos_ids = torch.arange(L, device=token_emb.device).unsqueeze(0).expand(B, -1) + 1
+    if bucket_mode == 'log2':
+        pos_ids = torch.floor(torch.log2(pos_ids.float())).long() + 1
+    elif bucket_mode != 'none':
+        raise ValueError(f"Unknown seq position bucket mode: {bucket_mode}")
+    pos_ids = torch.clamp(pos_ids, max=max_position)
+    return pos_ids.masked_fill(time_bucket_ids <= 0, 0)
 
 
-class TwoExpertPredictionHead(nn.Module):
-    """Small mixture-of-experts prediction head.
+class SeqContentTimePositionGate(nn.Module):
+    """Content-aware residual gate for sequence tokens.
 
-    This replaces only the final classifier. The backbone still produces one
-    final representation ``x`` with shape ``[B, D]``. Two independent MLP
-    experts score the same representation, and a lightweight gate decides how
-    much to trust each expert for each sample.
+    The input token already contains behavior content and time-bucket
+    embedding. This module adds a learnable position embedding before
+    generating the gate, so the gate can distinguish long-term high-value
+    behaviors from stale low-value noise instead of using time alone.
     """
 
     def __init__(
         self,
         d_model: int,
-        action_num: int,
+        max_position: int = 4096,
+        bucket_mode: str = 'none',
+        hidden_mult: int = 2,
         dropout: float = 0.0,
     ) -> None:
         super().__init__()
-        self.experts = nn.ModuleList([
-            nn.Sequential(
-                nn.Linear(d_model, d_model),
-                nn.LayerNorm(d_model),
-                nn.SiLU(),
-                nn.Dropout(dropout),
-                nn.Linear(d_model, action_num),
-            )
-            for _ in range(2)
-        ])
-        self.gate = nn.Linear(d_model, 2)
-        # Start as a uniform mixture. Experts are still independently
-        # initialized, so they can specialize during training.
-        nn.init.zeros_(self.gate.weight)
-        nn.init.zeros_(self.gate.bias)
+        self.max_position = max_position
+        self.bucket_mode = bucket_mode
+        self.position_embedding = nn.Embedding(max_position + 1, d_model, padding_idx=0)
+        hidden_dim = d_model * hidden_mult
+        self.gate = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.Linear(d_model, hidden_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, d_model),
+        )
+        self.scale = nn.Parameter(torch.tensor(0.0))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        expert_logits = torch.stack([expert(x) for expert in self.experts], dim=1)
-        weights = torch.softmax(self.gate(x), dim=-1).unsqueeze(-1)
-        return (expert_logits * weights).sum(dim=1)
+        nn.init.xavier_normal_(self.position_embedding.weight.data)
+        self.position_embedding.weight.data[0, :] = 0
+
+    def forward(
+        self,
+        token_emb: torch.Tensor,
+        time_bucket_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        pos_ids = _make_seq_position_ids(
+            token_emb, time_bucket_ids, self.max_position, self.bucket_mode)
+        gate_input = token_emb + self.position_embedding(pos_ids)
+        gate = torch.tanh(self.gate(gate_input))
+        return token_emb + self.scale * gate * token_emb
+
+
+class SeqPositionGate(nn.Module):
+    """Position-only residual gate for sequence tokens.
+
+    This is intended for ablation: the gate is generated only from the
+    behavior position inside the truncated history sequence. It does not look
+    at the time bucket value or token content, so it isolates the contribution
+    of recency-by-position.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        max_position: int = 4096,
+        bucket_mode: str = 'none',
+    ) -> None:
+        super().__init__()
+        self.max_position = max_position
+        self.bucket_mode = bucket_mode
+        self.position_embedding = nn.Embedding(max_position + 1, d_model, padding_idx=0)
+        self.gate_norm = nn.LayerNorm(d_model)
+        self.scale = nn.Parameter(torch.tensor(0.0))
+
+        nn.init.xavier_normal_(self.position_embedding.weight.data)
+        self.position_embedding.weight.data[0, :] = 0
+
+    def forward(
+        self,
+        token_emb: torch.Tensor,
+        time_bucket_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        pos_ids = _make_seq_position_ids(
+            token_emb, time_bucket_ids, self.max_position, self.bucket_mode)
+        gate = torch.tanh(self.gate_norm(self.position_embedding(pos_ids)))
+        return token_emb + self.scale * gate * token_emb
+
+
+class TargetDINBranch(nn.Module):
+    """DIN-style target-aware pooling over sequence domains.
+
+    Uses the final item-side NS representation as the target query and learns
+    a per-token relevance score for each behavior sequence. This branch is
+    intended as a low-risk residual head, so the owning model should multiply
+    its output by a zero-initialized scale.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        num_sequences: int,
+        hidden_mult: int = 2,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        hidden_dim = d_model * hidden_mult
+        self.score_mlp = nn.Sequential(
+            nn.Linear(4 * d_model, hidden_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.fuse = nn.Sequential(
+            nn.Linear(num_sequences * d_model, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+
+    def forward(
+        self,
+        target: torch.Tensor,
+        seq_tokens_list: List[torch.Tensor],
+        seq_masks_list: List[torch.Tensor],
+    ) -> torch.Tensor:
+        interests = []
+        for seq_tokens, mask in zip(seq_tokens_list, seq_masks_list):
+            target_expanded = target.unsqueeze(1).expand(-1, seq_tokens.shape[1], -1)
+            din_features = torch.cat([
+                seq_tokens,
+                target_expanded,
+                seq_tokens * target_expanded,
+                seq_tokens - target_expanded,
+            ], dim=-1)
+            scores = self.score_mlp(din_features).squeeze(-1)
+            scores = scores.masked_fill(mask, -1e9)
+            weights = torch.softmax(scores, dim=1).masked_fill(mask, 0.0)
+            weights = weights / weights.sum(dim=1, keepdim=True).clamp_min(1e-6)
+            interests.append(torch.sum(seq_tokens * weights.unsqueeze(-1), dim=1))
+
+        return self.fuse(torch.cat(interests, dim=-1))
 
 
 class PCVRHyFormer(nn.Module):
@@ -1605,7 +1465,6 @@ class PCVRHyFormer(nn.Module):
         user_ns_groups: List[List[int]],
         item_ns_groups: List[List[int]],
         user_dense_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
-        user_int_feature_specs_with_fid: Optional[List[Tuple[int, int, int, int]]] = None,
         # Model hyperparameters
         d_model: int = 64,
         emb_dim: int = 64,
@@ -1620,20 +1479,27 @@ class PCVRHyFormer(nn.Module):
         action_num: int = 1,
         num_time_buckets: int = 65,
         rank_mixer_mode: str = 'full',
-        query_mixer_type: str = 'rankmixer',
         use_rope: bool = False,
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
         use_global_time_features: bool = False,
+        global_time_scale: float = 1.0,
         use_global_day_bucket: bool = False,
-        use_expert_head: bool = False,
+        use_global_seq_len_features: bool = False,
         use_dense_group_projector: bool = False,
+        use_dense_stat_log1p: bool = False,
         use_missing_indicators: bool = False,
-        use_aligned_int_dense: bool = False,
-        use_int_dense_pair_mlp: bool = False,
-        use_int_dense_pair_token: bool = False,
-        use_positionwise_89_91_fusion: bool = False,
+        use_seq_recency_gate: bool = False,
+        use_seq_position_embedding: bool = False,
+        use_seq_position_gate: bool = False,
+        use_seq_content_time_pos_gate: bool = False,
+        seq_position_max_len: int = 4096,
+        seq_position_bucket_mode: str = 'none',
+        use_hstu_u_gate: bool = False,
+        use_rankmixer_token_gate: bool = False,
+        use_final_ns_residual: bool = False,
+        use_target_din_branch: bool = False,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1649,19 +1515,34 @@ class PCVRHyFormer(nn.Module):
         self.num_sequences = len(self.seq_domains)
         self.num_time_buckets = num_time_buckets
         self.rank_mixer_mode = rank_mixer_mode
-        self.query_mixer_type = query_mixer_type
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.use_global_time_features = use_global_time_features
+        self.global_time_scale = global_time_scale
         self.use_global_day_bucket = use_global_day_bucket
-        self.use_expert_head = use_expert_head
+        self.use_global_seq_len_features = use_global_seq_len_features
         self.use_dense_group_projector = use_dense_group_projector
+        self.use_dense_stat_log1p = use_dense_stat_log1p
         self.use_missing_indicators = use_missing_indicators
-        self.use_int_dense_pair_mlp = use_int_dense_pair_mlp or use_aligned_int_dense
-        self.use_int_dense_pair_token = use_int_dense_pair_token
-        self.use_positionwise_89_91_fusion = use_positionwise_89_91_fusion
+        self.use_seq_recency_gate = use_seq_recency_gate and num_time_buckets > 0
+        self.use_seq_position_embedding = use_seq_position_embedding
+        self.use_seq_position_gate = use_seq_position_gate
+        self.use_seq_content_time_pos_gate = (
+            use_seq_content_time_pos_gate and num_time_buckets > 0
+        )
+        self.seq_position_max_len = seq_position_max_len
+        self.seq_position_bucket_mode = seq_position_bucket_mode
+        self.use_hstu_u_gate = use_hstu_u_gate
+        self.use_rankmixer_token_gate = use_rankmixer_token_gate
+        self.use_final_ns_residual = use_final_ns_residual
+        self.use_target_din_branch = use_target_din_branch
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.dense_stat_log1p_slices = [
+            (offset, length)
+            for fid, offset, length in (user_dense_feature_specs or [])
+            if fid in {62, 63, 64, 65, 66}
+        ]
 
         # ================== NS Tokens Construction ==================
 
@@ -1713,14 +1594,17 @@ class PCVRHyFormer(nn.Module):
         else:
             raise ValueError(f"Unknown ns_tokenizer_type: {ns_tokenizer_type}")
 
+        self.num_user_ns = num_user_ns
+        self.num_item_ns = num_item_ns
+
         # User dense feature projection (if available)
         self.has_user_dense = user_dense_dim > 0
         if self.has_user_dense:
-            if use_dense_group_projector and user_dense_feature_specs is not None:
+            if use_dense_group_projector:
                 self.user_dense_proj = DenseGroupProjector(
-                    feature_specs=user_dense_feature_specs,
-                    total_dim=user_dense_dim,
-                    d_model=d_model,
+                    user_dense_feature_specs or [],
+                    user_dense_dim,
+                    d_model,
                 )
             else:
                 self.user_dense_proj = nn.Sequential(
@@ -1728,46 +1612,20 @@ class PCVRHyFormer(nn.Module):
                     nn.LayerNorm(d_model),
                 )
 
-        self.int_dense_pair_projector = None
-        self.int_dense_pair_scale = None
-        self.positionwise_89_91_projector = None
-        if self.use_int_dense_pair_mlp or self.use_int_dense_pair_token:
-            if user_int_feature_specs_with_fid is None or user_dense_feature_specs is None:
-                logging.warning(
-                    "Int-dense pair features requested but user int/dense "
-                    "specs are unavailable; disabling 62-66 pair branch.")
-            else:
-                pair_projector = IntDensePairMLPProjector(
-                    user_int_feature_specs_with_fid=user_int_feature_specs_with_fid,
-                    user_dense_feature_specs=user_dense_feature_specs,
-                    emb_dim=emb_dim,
-                    d_model=d_model,
-                    target_fids=(62, 63, 64, 65, 66),
-                    dense_transform='positive_log',
-                    emb_skip_threshold=emb_skip_threshold,
+        if use_missing_indicators:
+            self.user_int_missing_proj = nn.Sequential(
+                nn.Linear(len(user_int_feature_specs), num_user_ns * d_model),
+                nn.LayerNorm(num_user_ns * d_model),
+            )
+            self.item_int_missing_proj = nn.Sequential(
+                nn.Linear(len(item_int_feature_specs), num_item_ns * d_model),
+                nn.LayerNorm(num_item_ns * d_model),
+            )
+            if self.has_user_dense:
+                self.user_dense_missing_proj = nn.Sequential(
+                    nn.Linear(len(user_dense_feature_specs or []), d_model),
+                    nn.LayerNorm(d_model),
                 )
-                if pair_projector.num_aligned_fids > 0:
-                    self.int_dense_pair_projector = pair_projector
-                    if self.use_int_dense_pair_mlp:
-                        self.int_dense_pair_scale = nn.Parameter(torch.tensor(0.0))
-
-        if self.use_positionwise_89_91_fusion:
-            if user_int_feature_specs_with_fid is None or user_dense_feature_specs is None:
-                logging.warning(
-                    "use_positionwise_89_91_fusion=True but user int/dense "
-                    "specs are unavailable; disabling 89-91 fusion branch.")
-            else:
-                pos_projector = IntDensePairMLPProjector(
-                    user_int_feature_specs_with_fid=user_int_feature_specs_with_fid,
-                    user_dense_feature_specs=user_dense_feature_specs,
-                    emb_dim=emb_dim,
-                    d_model=d_model,
-                    target_fids=(89, 90, 91),
-                    dense_transform='raw',
-                    emb_skip_threshold=emb_skip_threshold,
-                )
-                if pos_projector.num_aligned_fids > 0:
-                    self.positionwise_89_91_projector = pos_projector
 
         # Item dense feature projection (if available)
         self.has_item_dense = item_dense_dim > 0
@@ -1777,50 +1635,9 @@ class PCVRHyFormer(nn.Module):
                 nn.LayerNorm(d_model),
             )
 
-        self.user_int_missing_proj = None
-        self.item_int_missing_proj = None
-        self.user_dense_missing_proj = None
-        if use_missing_indicators:
-            user_int_missing_dim = len(user_int_feature_specs)
-            item_int_missing_dim = len(item_int_feature_specs)
-            user_dense_missing_dim = len(user_dense_feature_specs or [])
-            if user_int_missing_dim > 0:
-                self.user_int_missing_proj = nn.Sequential(
-                    nn.Linear(user_int_missing_dim, d_model),
-                    nn.LayerNorm(d_model),
-                    nn.SiLU(),
-                )
-                self.user_int_missing_scale = nn.Parameter(torch.tensor(0.0))
-            if item_int_missing_dim > 0:
-                self.item_int_missing_proj = nn.Sequential(
-                    nn.Linear(item_int_missing_dim, d_model),
-                    nn.LayerNorm(d_model),
-                    nn.SiLU(),
-                )
-                self.item_int_missing_scale = nn.Parameter(torch.tensor(0.0))
-            if user_dense_missing_dim > 0:
-                self.user_dense_missing_proj = nn.Sequential(
-                    nn.Linear(user_dense_missing_dim, d_model),
-                    nn.LayerNorm(d_model),
-                    nn.SiLU(),
-                )
-                self.user_dense_missing_scale = nn.Parameter(torch.tensor(0.0))
-            logging.info(
-                "Missing indicators enabled: "
-                f"user_int_dim={user_int_missing_dim}, "
-                f"item_int_dim={item_int_missing_dim}, "
-                f"user_dense_dim={user_dense_missing_dim}")
-
         # Total NS token count
-        extra_user_tokens = 0
-        if self.use_int_dense_pair_token and self.int_dense_pair_projector is not None:
-            extra_user_tokens += 1
-        if self.positionwise_89_91_projector is not None:
-            extra_user_tokens += 1
-
         self.num_ns = (num_user_ns + (1 if self.has_user_dense else 0)
-                       + num_item_ns + (1 if self.has_item_dense else 0)
-                       + extra_user_tokens)
+                       + num_item_ns + (1 if self.has_item_dense else 0))
 
         # ================== Check d_model % T == 0 constraint (full mode only) ==================
         T = num_queries * self.num_sequences + self.num_ns
@@ -1883,6 +1700,29 @@ class PCVRHyFormer(nn.Module):
         # ================== Time Interval Bucket Embedding (optional) ==================
         if num_time_buckets > 0:
             self.time_embedding = nn.Embedding(num_time_buckets, d_model, padding_idx=0)
+            if use_seq_recency_gate:
+                self.seq_recency_gate = nn.Embedding(
+                    num_time_buckets, d_model, padding_idx=0)
+                self.seq_recency_gate_scale = nn.Parameter(torch.tensor(0.0))
+            if use_seq_content_time_pos_gate:
+                self.seq_content_time_pos_gate = SeqContentTimePositionGate(
+                    d_model=d_model,
+                    max_position=seq_position_max_len,
+                    bucket_mode=seq_position_bucket_mode,
+                    hidden_mult=2,
+                    dropout=dropout_rate,
+                )
+        if use_seq_position_embedding:
+            self.seq_position_embedding = nn.Embedding(
+                seq_position_max_len + 1, d_model, padding_idx=0)
+            nn.init.xavier_normal_(self.seq_position_embedding.weight.data)
+            self.seq_position_embedding.weight.data[0, :] = 0
+        if use_seq_position_gate:
+            self.seq_position_gate = SeqPositionGate(
+                d_model=d_model,
+                max_position=seq_position_max_len,
+                bucket_mode=seq_position_bucket_mode,
+            )
 
         # ================== HyFormer Components ==================
         # MultiSeqQueryGenerator
@@ -1908,7 +1748,8 @@ class PCVRHyFormer(nn.Module):
                 top_k=seq_top_k,
                 causal=seq_causal,
                 rank_mixer_mode=rank_mixer_mode,
-                query_mixer_type=query_mixer_type,
+                use_hstu_u_gate=use_hstu_u_gate,
+                use_rankmixer_token_gate=use_rankmixer_token_gate,
             )
             for _ in range(num_hyformer_blocks)
         ])
@@ -1925,6 +1766,22 @@ class PCVRHyFormer(nn.Module):
             nn.Linear(num_queries * self.num_sequences * d_model, d_model),
             nn.LayerNorm(d_model),
         )
+        if use_final_ns_residual:
+            self.final_ns_proj = nn.Sequential(
+                nn.LayerNorm(d_model),
+                nn.Linear(d_model, d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, d_model),
+            )
+            self.final_ns_scale = nn.Parameter(torch.tensor(0.0))
+        if use_target_din_branch:
+            self.target_din_branch = TargetDINBranch(
+                d_model=d_model,
+                num_sequences=self.num_sequences,
+                hidden_mult=2,
+                dropout=dropout_rate,
+            )
+            self.target_din_scale = nn.Parameter(torch.tensor(0.0))
 
         if use_global_time_features:
             self.global_time_proj = nn.Sequential(
@@ -1934,23 +1791,24 @@ class PCVRHyFormer(nn.Module):
             )
         if use_global_day_bucket:
             self.global_day_embedding = nn.Embedding(512, d_model)
+        if use_global_seq_len_features:
+            self.global_seq_len_proj = nn.Sequential(
+                nn.Linear(self.num_sequences * 2, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+            )
 
         # Dropout
         self.emb_dropout = nn.Dropout(dropout_rate)
 
-        # Classifier. The expert head is a small controlled experiment on the
-        # final prediction layer only; it does not change the HyFormer
-        # backbone, sequence encoder, or RankMixer token mixing.
-        if use_expert_head:
-            self.clsfier = TwoExpertPredictionHead(d_model, action_num, dropout_rate)
-        else:
-            self.clsfier = nn.Sequential(
-                nn.Linear(d_model, d_model),
-                nn.LayerNorm(d_model),
-                nn.SiLU(),
-                nn.Dropout(dropout_rate),
-                nn.Linear(d_model, action_num)
-            )
+        # Classifier
+        self.clsfier = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+            nn.Dropout(dropout_rate),
+            nn.Linear(d_model, action_num)
+        )
 
         # Initialize parameters
         self._init_params()
@@ -1988,6 +1846,9 @@ class PCVRHyFormer(nn.Module):
         if self.num_time_buckets > 0:
             nn.init.xavier_normal_(self.time_embedding.weight.data)
             self.time_embedding.weight.data[0, :] = 0
+            if self.use_seq_recency_gate:
+                nn.init.xavier_normal_(self.seq_recency_gate.weight.data)
+                self.seq_recency_gate.weight.data[0, :] = 0
         if self.use_global_day_bucket:
             nn.init.xavier_normal_(self.global_day_embedding.weight.data)
 
@@ -2094,6 +1955,22 @@ class PCVRHyFormer(nn.Module):
         # Add time bucket embedding (all-zero ids produce zero vectors via padding_idx=0)
         if self.num_time_buckets > 0:
             token_emb = token_emb + self.time_embedding(time_bucket_ids)
+        if self.use_seq_position_embedding:
+            pos_ids = _make_seq_position_ids(
+                token_emb,
+                time_bucket_ids,
+                self.seq_position_max_len,
+                self.seq_position_bucket_mode,
+            )
+            token_emb = token_emb + self.seq_position_embedding(pos_ids)
+        if self.num_time_buckets > 0:
+            if self.use_seq_recency_gate:
+                gate = torch.tanh(self.seq_recency_gate(time_bucket_ids))
+                token_emb = token_emb + self.seq_recency_gate_scale * gate * token_emb
+            if self.use_seq_content_time_pos_gate:
+                token_emb = self.seq_content_time_pos_gate(token_emb, time_bucket_ids)
+        if self.use_seq_position_gate:
+            token_emb = self.seq_position_gate(token_emb, time_bucket_ids)
 
         return token_emb
 
@@ -2152,6 +2029,15 @@ class PCVRHyFormer(nn.Module):
         all_q = torch.cat(curr_qs, dim=1)  # (B, Nq*S, D)
         output = all_q.view(B, -1)  # (B, Nq*S*D)
         output = self.output_proj(output)  # (B, D)
+        if self.use_final_ns_residual:
+            ns_output = self.final_ns_proj(curr_ns.mean(dim=1))
+            output = output + self.final_ns_scale * ns_output
+        if self.use_target_din_branch:
+            item_start = self.num_user_ns + (1 if self.has_user_dense else 0)
+            item_end = item_start + self.num_item_ns
+            item_target = curr_ns[:, item_start:item_end, :].mean(dim=1)
+            din_output = self.target_din_branch(item_target, curr_seqs, curr_masks)
+            output = output + self.target_din_scale * din_output
 
         return output
 
@@ -2174,92 +2060,91 @@ class PCVRHyFormer(nn.Module):
                 torch.sin(two_pi * week_phase),
                 torch.cos(two_pi * week_phase),
             ], dim=-1)
-            output = output + self.global_time_proj(time_feats)
+            output = output + self.global_time_scale * self.global_time_proj(time_feats)
         if self.use_global_day_bucket:
             day_ids = torch.div(timestamp.to(output.device), 86400, rounding_mode='floor').long()
             output = output + self.global_day_embedding(torch.remainder(day_ids, 512))
         return output
 
-    def _missing_residual(
+    def _add_global_seq_len_features(
         self,
-        missing_feats: Optional[torch.Tensor],
-        proj: Optional[nn.Module],
-        scale_name: str,
-        reference: torch.Tensor,
-    ) -> Optional[torch.Tensor]:
-        if not self.use_missing_indicators or proj is None or missing_feats is None:
-            return None
-        if missing_feats.numel() == 0:
-            return None
-        feats = missing_feats.to(device=reference.device, dtype=reference.dtype)
-        return getattr(self, scale_name) * proj(feats)
+        output: torch.Tensor,
+        seq_lens: dict,
+        seq_data: dict,
+    ) -> torch.Tensor:
+        if not self.use_global_seq_len_features:
+            return output
 
-    def _build_ns_tokens(self, inputs: ModelInput) -> torch.Tensor:
+        len_feats = []
+        for domain in self.seq_domains:
+            lengths = seq_lens[domain].to(device=output.device, dtype=torch.float32)
+            max_len = float(seq_data[domain].shape[2])
+            len_feats.append(lengths / max_len)
+            len_feats.append(torch.log1p(lengths) / math.log1p(max_len))
+        return output + self.global_seq_len_proj(torch.stack(len_feats, dim=-1))
+
+    def _add_missing_indicator_tokens(
+        self,
+        inputs: ModelInput,
+        user_ns: torch.Tensor,
+        item_ns: torch.Tensor,
+        user_dense_tok: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        if not self.use_missing_indicators:
+            return user_ns, item_ns, user_dense_tok
+
+        B = user_ns.shape[0]
+        user_missing = inputs.user_int_missing_feats.to(device=user_ns.device, dtype=torch.float32)
+        user_ns = user_ns + F.silu(
+            self.user_int_missing_proj(user_missing)
+        ).view(B, self.num_user_ns, self.d_model)
+
+        item_missing = inputs.item_int_missing_feats.to(device=item_ns.device, dtype=torch.float32)
+        item_ns = item_ns + F.silu(
+            self.item_int_missing_proj(item_missing)
+        ).view(B, self.num_item_ns, self.d_model)
+
+        if user_dense_tok is not None:
+            dense_missing = inputs.user_dense_missing_feats.to(
+                device=user_dense_tok.device, dtype=torch.float32)
+            user_dense_tok = user_dense_tok + F.silu(
+                self.user_dense_missing_proj(dense_missing)
+            ).unsqueeze(1)
+
+        return user_ns, item_ns, user_dense_tok
+
+    def _transform_user_dense_feats(self, user_dense_feats: torch.Tensor) -> torch.Tensor:
+        if not self.use_dense_stat_log1p or not self.dense_stat_log1p_slices:
+            return user_dense_feats
+
+        transformed = user_dense_feats.clone()
+        for offset, length in self.dense_stat_log1p_slices:
+            values = transformed[:, offset:offset + length]
+            transformed[:, offset:offset + length] = torch.log1p(torch.clamp(values, min=0.0))
+        return transformed
+
+    def forward(self, inputs: ModelInput) -> torch.Tensor:
+        """Runs the forward pass of the PCVRHyFormer model."""
+        # 1. NS tokens: grouped projection
         user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
 
-        int_dense_pair_vec = None
-        if self.int_dense_pair_projector is not None:
-            int_dense_pair_vec = self.int_dense_pair_projector(
-                inputs.user_int_feats,
-                inputs.user_dense_feats,
-            )
-
-        user_missing_vec = self._missing_residual(
-            inputs.user_int_missing_feats,
-            self.user_int_missing_proj,
-            'user_int_missing_scale',
-            user_ns,
-        )
-        if user_missing_vec is not None:
-            user_ns = user_ns + user_missing_vec.unsqueeze(1)
-
-        item_missing_vec = self._missing_residual(
-            inputs.item_int_missing_feats,
-            self.item_int_missing_proj,
-            'item_int_missing_scale',
-            item_ns,
-        )
-        if item_missing_vec is not None:
-            item_ns = item_ns + item_missing_vec.unsqueeze(1)
+        user_dense_tok = None
+        if self.has_user_dense:
+            user_dense_feats = self._transform_user_dense_feats(inputs.user_dense_feats)
+            user_dense_tok = F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)  # (B, 1, D)
+        user_ns, item_ns, user_dense_tok = self._add_missing_indicator_tokens(
+            inputs, user_ns, item_ns, user_dense_tok)
 
         ns_parts = [user_ns]
-        if self.has_user_dense:
-            user_dense_vec = F.silu(self.user_dense_proj(inputs.user_dense_feats))
-            if (
-                self.use_int_dense_pair_mlp
-                and int_dense_pair_vec is not None
-                and self.int_dense_pair_scale is not None
-            ):
-                user_dense_vec = user_dense_vec + self.int_dense_pair_scale * int_dense_pair_vec
-            dense_missing_vec = self._missing_residual(
-                inputs.user_dense_missing_feats,
-                self.user_dense_missing_proj,
-                'user_dense_missing_scale',
-                user_dense_vec,
-            )
-            if dense_missing_vec is not None:
-                user_dense_vec = user_dense_vec + dense_missing_vec
-            user_dense_tok = user_dense_vec.unsqueeze(1)  # (B, 1, D)
+        if user_dense_tok is not None:
             ns_parts.append(user_dense_tok)
-        if self.use_int_dense_pair_token and int_dense_pair_vec is not None:
-            ns_parts.append(int_dense_pair_vec.unsqueeze(1))
-        if self.positionwise_89_91_projector is not None:
-            ns_parts.append(self.positionwise_89_91_projector(
-                inputs.user_int_feats,
-                inputs.user_dense_feats,
-            ).unsqueeze(1))
         ns_parts.append(item_ns)
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)  # (B, 1, D)
             ns_parts.append(item_dense_tok)
 
-        return torch.cat(ns_parts, dim=1)  # (B, num_ns, D)
-
-    def forward(self, inputs: ModelInput) -> torch.Tensor:
-        """Runs the forward pass of the PCVRHyFormer model."""
-        # 1. NS tokens: grouped projection
-        ns_tokens = self._build_ns_tokens(inputs)
+        ns_tokens = torch.cat(ns_parts, dim=1)  # (B, num_ns, D)
 
         # 2. Embed each sequence domain (dynamic)
         seq_tokens_list = []
@@ -2283,6 +2168,7 @@ class PCVRHyFormer(nn.Module):
             apply_dropout=self.training
         )
         output = self._add_global_time_features(output, inputs.timestamp)
+        output = self._add_global_seq_len_features(output, inputs.seq_lens, inputs.seq_data)
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
@@ -2291,7 +2177,25 @@ class PCVRHyFormer(nn.Module):
     def predict(self, inputs: ModelInput) -> Tuple[torch.Tensor, torch.Tensor]:
         """Runs inference without dropout, returning both logits and embeddings."""
         # Reuses forward logic but without dropout
-        ns_tokens = self._build_ns_tokens(inputs)
+        user_ns = self.user_ns_tokenizer(inputs.user_int_feats)
+        item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
+
+        user_dense_tok = None
+        if self.has_user_dense:
+            user_dense_feats = self._transform_user_dense_feats(inputs.user_dense_feats)
+            user_dense_tok = F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)
+        user_ns, item_ns, user_dense_tok = self._add_missing_indicator_tokens(
+            inputs, user_ns, item_ns, user_dense_tok)
+
+        ns_parts = [user_ns]
+        if user_dense_tok is not None:
+            ns_parts.append(user_dense_tok)
+        ns_parts.append(item_ns)
+        if self.has_item_dense:
+            item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)
+            ns_parts.append(item_dense_tok)
+
+        ns_tokens = torch.cat(ns_parts, dim=1)
 
         seq_tokens_list = []
         seq_masks_list = []
@@ -2312,6 +2216,7 @@ class PCVRHyFormer(nn.Module):
             apply_dropout=False
         )
         output = self._add_global_time_features(output, inputs.timestamp)
+        output = self._add_global_seq_len_features(output, inputs.seq_lens, inputs.seq_data)
 
         logits = self.clsfier(output)
         return logits, output

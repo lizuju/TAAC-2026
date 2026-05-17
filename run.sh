@@ -1,24 +1,31 @@
 #!/bin/bash
+set -e
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
 
 # ---- Active config: RankMixer NS tokenizer (no ns_groups.json required) ----
+# Runtime speed ablation options:
+#   add --use_amp --amp_dtype bf16
+#   optionally add --use_compile --compile_mode reduce-overhead
 python3 -u "${SCRIPT_DIR}/train.py" \
     --ns_tokenizer_type rankmixer \
-    --d_model 128 \
-    --user_ns_tokens 10 \
-    --item_ns_tokens 3 \
-    --num_queries 4 \
+    --user_ns_tokens 5 \
+    --item_ns_tokens 2 \
+    --num_queries 2 \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
     --use_global_time_features \
     --use_dense_group_projector \
-    --use_int_dense_pair_mlp \
-    --use_int_dense_pair_token \
-    --use_positionwise_89_91_fusion \
+    --use_seq_position_embedding \
+    --seq_position_bucket_mode log2 \
+    --use_hstu_u_gate \
+    --use_rankmixer_token_gate \
     --loss_type focal \
     --focal_alpha 0.25 \
     --focal_gamma 0.25 \
+    --lr_scheduler cosine \
+    --lr_warmup_ratio 0.05 \
     --num_workers 8 \
     "$@"
 
@@ -33,7 +40,24 @@ python3 -u "${SCRIPT_DIR}/train.py" \
 #     --ns_groups_json "${SCRIPT_DIR}/ns_groups.json" \
 #     --num_queries 1 \
 #     --emb_skip_threshold 1000000 \
-#    --use_expert_head \
-#    --query_mixer_type self_attention \
 #     --num_workers 8 \
 #     "$@"
+
+
+# --use_seq_recency_gate
+# 只看时间 bucket，旧版本。
+
+# bash
+
+# --use_seq_position_gate
+# 只看行为位置，新加的 pos-only ablation。
+
+# bash
+
+# --use_seq_content_time_pos_gate
+
+# --use_final_ns_residual
+# zero-init residual from final NS tokens into final representation.
+
+# --use_target_din_branch
+# zero-init DIN-style branch: item target attends to each sequence domain.

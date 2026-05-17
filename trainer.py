@@ -46,13 +46,11 @@ class PCVRHyFormerRankingTrainer:
         device: str,
         save_dir: str,
         early_stopping: EarlyStopping,
-        lr_schedule: str = 'constant',
-        lr_warmup_epochs: float = 0.0,
-        lr_decay_epochs: float = 0.0,
-        min_lr_ratio: float = 0.1,
         loss_type: str = 'bce',
         focal_alpha: float = 0.1,
         focal_gamma: float = 2.0,
+        lr_scheduler: str = 'none',
+        lr_warmup_ratio: float = 0.0,
         sparse_lr: float = 0.05,
         sparse_weight_decay: float = 0.0,
         reinit_sparse_after_epoch: int = 1,
@@ -63,8 +61,13 @@ class PCVRHyFormerRankingTrainer:
         ns_groups_path: Optional[str] = None,
         eval_every_n_steps: int = 0,
         train_config: Optional[Dict[str, Any]] = None,
+        use_amp: bool = False,
+        amp_dtype: str = 'bf16',
+        use_compile: bool = False,
+        compile_mode: str = 'default',
     ) -> None:
         self.model: nn.Module = model
+        self.forward_model: nn.Module = model
         self.train_loader: DataLoader = train_loader
         self.valid_loader: DataLoader = valid_loader
         self.writer = writer
@@ -98,17 +101,6 @@ class PCVRHyFormerRankingTrainer:
                 model.parameters(), lr=lr, betas=(0.9, 0.98)
             )
 
-        if lr_schedule not in ('constant', 'warmup_cosine'):
-            raise ValueError(
-                f"Unknown lr_schedule={lr_schedule!r}; expected "
-                "'constant' or 'warmup_cosine'.")
-        if lr_warmup_epochs < 0:
-            raise ValueError("lr_warmup_epochs must be non-negative")
-        if lr_decay_epochs < 0:
-            raise ValueError("lr_decay_epochs must be non-negative")
-        if not 0.0 <= min_lr_ratio <= 1.0:
-            raise ValueError("min_lr_ratio must be in [0, 1]")
-
         self.num_epochs: int = num_epochs
         self.device: str = device
         self.save_dir: str = save_dir
@@ -116,57 +108,78 @@ class PCVRHyFormerRankingTrainer:
         self.loss_type: str = loss_type
         self.focal_alpha: float = focal_alpha
         self.focal_gamma: float = focal_gamma
+        self.lr_scheduler: str = lr_scheduler
+        self.lr_warmup_ratio: float = lr_warmup_ratio
         self.reinit_sparse_after_epoch: int = reinit_sparse_after_epoch
         self.reinit_cardinality_threshold: int = reinit_cardinality_threshold
         self.sparse_lr: float = sparse_lr
         self.sparse_weight_decay: float = sparse_weight_decay
-        self.base_lr: float = lr
-        self.lr_schedule: str = lr_schedule
-        self.lr_warmup_epochs: float = lr_warmup_epochs
-        self.lr_decay_epochs: float = lr_decay_epochs
-        self.min_lr_ratio: float = min_lr_ratio
-        self.steps_per_epoch: int = max(1, len(self.train_loader))
-        self.warmup_steps: float = self.steps_per_epoch * lr_warmup_epochs
-        decay_epochs = lr_decay_epochs if lr_decay_epochs > 0 else num_epochs
-        self.decay_steps: float = max(1.0, self.steps_per_epoch * decay_epochs)
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
         self.train_config: Optional[Dict[str, Any]] = train_config
+        self.use_amp = bool(use_amp and str(device).startswith('cuda') and torch.cuda.is_available())
+        self.amp_dtype = torch.bfloat16 if amp_dtype == 'bf16' else torch.float16
+        self.use_amp_scaler = bool(self.use_amp and amp_dtype == 'fp16')
+        self.grad_scaler = torch.cuda.amp.GradScaler(enabled=self.use_amp_scaler)
+        self.use_compile = bool(use_compile)
+        self.compile_mode = compile_mode
+        if self.use_compile:
+            if hasattr(torch, 'compile'):
+                mode = None if compile_mode == 'default' else compile_mode
+                self.forward_model = torch.compile(self.model, mode=mode)
+                logging.info(f"torch.compile enabled for training forward, mode={compile_mode}")
+            else:
+                self.use_compile = False
+                logging.warning("torch.compile requested but unavailable; continuing without compile")
+        if self.use_amp:
+            logging.info(
+                f"AMP enabled for training: dtype={amp_dtype}, "
+                f"grad_scaler={self.use_amp_scaler}")
+        elif use_amp:
+            logging.warning("AMP requested but CUDA is unavailable or device is not cuda; disabled")
+        self._dense_base_lrs = [group['lr'] for group in self.dense_optimizer.param_groups]
+        self._dense_lr_step = 0
+        self._dense_lr_total_steps = 0
+        self._dense_lr_warmup_steps = 0
+        if self.lr_scheduler == 'cosine':
+            schedule_epochs = min(self.num_epochs, max(1, self.early_stopping.patience * 2 + 2))
+            self._dense_lr_total_steps = max(1, len(self.train_loader) * schedule_epochs)
+            self._dense_lr_warmup_steps = int(self._dense_lr_total_steps * self.lr_warmup_ratio)
+            self._apply_dense_lr_scale(self._dense_lr_scale(0))
+            logging.info(
+                f"Dense lr scheduler=cosine, total_steps={self._dense_lr_total_steps}, "
+                f"warmup_steps={self._dense_lr_warmup_steps}, schedule_epochs={schedule_epochs}"
+            )
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
                      f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
-        logging.info(
-            f"LR schedule={lr_schedule}, base_dense_lr={lr}, "
-            f"warmup_epochs={lr_warmup_epochs}, warmup_steps={self.warmup_steps:.1f}, "
-            f"decay_epochs={decay_epochs}, decay_steps={self.decay_steps:.1f}, "
-            f"min_lr_ratio={min_lr_ratio}, sparse_lr_fixed={sparse_lr}")
 
-    def _dense_lr_multiplier(self, step: int) -> float:
-        """Return the dense LR multiplier for a 1-based optimizer step."""
-        if self.lr_schedule == 'constant':
+    def _autocast_context(self):
+        return torch.autocast(
+            device_type='cuda',
+            dtype=self.amp_dtype,
+            enabled=self.use_amp,
+        )
+
+    def _dense_lr_scale(self, step: int) -> float:
+        if self.lr_scheduler != 'cosine':
             return 1.0
+        if self._dense_lr_warmup_steps > 0 and step < self._dense_lr_warmup_steps:
+            return max(float(step + 1) / float(self._dense_lr_warmup_steps), 1e-8)
+        decay_steps = max(1, self._dense_lr_total_steps - self._dense_lr_warmup_steps)
+        progress = min(1.0, max(0.0, float(step - self._dense_lr_warmup_steps) / float(decay_steps)))
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
 
-        if self.warmup_steps > 0 and step <= self.warmup_steps:
-            return max(step / self.warmup_steps, 1e-8)
+    def _apply_dense_lr_scale(self, scale: float) -> None:
+        for group, base_lr in zip(self.dense_optimizer.param_groups, self._dense_base_lrs):
+            group['lr'] = base_lr * scale
 
-        if self.decay_steps <= self.warmup_steps:
-            return self.min_lr_ratio
-
-        progress = (step - self.warmup_steps) / (self.decay_steps - self.warmup_steps)
-        progress = min(1.0, max(0.0, progress))
-        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-        return self.min_lr_ratio + (1.0 - self.min_lr_ratio) * cosine
-
-    def _set_dense_lr(self, step: int) -> float:
-        """Update dense AdamW LR for this step and return the applied value."""
-        dense_lr = self.base_lr * self._dense_lr_multiplier(step)
-        for group in self.dense_optimizer.param_groups:
-            group['lr'] = dense_lr
-        return dense_lr
-
-    def _get_dense_lr(self) -> float:
-        return float(self.dense_optimizer.param_groups[0]['lr'])
+    def _step_dense_lr_scheduler(self) -> None:
+        if self.lr_scheduler != 'cosine':
+            return
+        self._dense_lr_step += 1
+        self._apply_dense_lr_scale(self._dense_lr_scale(self._dense_lr_step))
 
     def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
         """Build a checkpoint sub-directory name such as
@@ -352,28 +365,19 @@ class PCVRHyFormerRankingTrainer:
         total_step = 0
 
         for epoch in range(1, self.num_epochs + 1):
-            logging.info(
-                f"Epoch {epoch} starting dense_lr={self._get_dense_lr():.8g}, "
-                f"sparse_lr={self.sparse_lr:.8g}")
             train_pbar = tqdm(enumerate(self.train_loader), total=len(self.train_loader),
                               dynamic_ncols=True)
             loss_sum = 0.0
 
             for step, batch in train_pbar:
-                next_step = total_step + 1
-                dense_lr = self._set_dense_lr(next_step)
                 loss = self._train_step(batch)
-                total_step = next_step
+                total_step += 1
                 loss_sum += loss
 
                 if self.writer:
                     self.writer.add_scalar('Loss/train', loss, total_step)
-                    self.writer.add_scalar('LR/dense', dense_lr, total_step)
 
-                train_pbar.set_postfix({
-                    "loss": f"{loss:.4f}",
-                    "lr": f"{dense_lr:.2e}",
-                })
+                train_pbar.set_postfix({"loss": f"{loss:.4f}"})
 
                 # Step-level validation (only when eval_every_n_steps > 0).
                 if self.eval_every_n_steps > 0 and total_step % self.eval_every_n_steps == 0:
@@ -394,9 +398,7 @@ class PCVRHyFormerRankingTrainer:
                         logging.info(f"Early stopping at step {total_step}")
                         return
 
-            logging.info(
-                f"Epoch {epoch}, Average Loss: {loss_sum / len(self.train_loader)}, "
-                f"dense_lr={self._get_dense_lr():.8g}, sparse_lr={self.sparse_lr:.8g}")
+            logging.info(f"Epoch {epoch}, Average Loss: {loss_sum / len(self.train_loader)}")
 
             val_auc, val_logloss = self.evaluate(epoch=epoch)
             self.model.train()
@@ -461,9 +463,9 @@ class PCVRHyFormerRankingTrainer:
             item_int_feats=device_batch['item_int_feats'],
             user_dense_feats=device_batch['user_dense_feats'],
             item_dense_feats=device_batch['item_dense_feats'],
-            user_int_missing_feats=device_batch.get('user_int_missing_feats'),
-            item_int_missing_feats=device_batch.get('item_int_missing_feats'),
-            user_dense_missing_feats=device_batch.get('user_dense_missing_feats'),
+            user_int_missing_feats=device_batch['user_int_missing_feats'],
+            item_int_missing_feats=device_batch['item_int_missing_feats'],
+            user_dense_missing_feats=device_batch['user_dense_missing_feats'],
             timestamp=device_batch['timestamp'],
             seq_data=seq_data,
             seq_lens=seq_lens,
@@ -480,21 +482,36 @@ class PCVRHyFormerRankingTrainer:
             self.sparse_optimizer.zero_grad()
 
         model_input = self._make_model_input(device_batch)
-        logits = self.model(model_input)  # (B, 1)
+        with self._autocast_context():
+            logits = self.forward_model(model_input)  # (B, 1)
         logits = logits.squeeze(-1)  # (B,)
 
+        loss_logits = logits.float()
         if self.loss_type == 'focal':
-            loss = sigmoid_focal_loss(logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
+            loss = sigmoid_focal_loss(loss_logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
         else:
-            loss = F.binary_cross_entropy_with_logits(logits, label)
-        loss.backward()
+            loss = F.binary_cross_entropy_with_logits(loss_logits, label)
+        if self.use_amp_scaler:
+            self.grad_scaler.scale(loss).backward()
+            self.grad_scaler.unscale_(self.dense_optimizer)
+            if self.sparse_optimizer is not None:
+                self.grad_scaler.unscale_(self.sparse_optimizer)
+        else:
+            loss.backward()
         # foreach=False: avoids a PyTorch _foreach_norm CUDA kernel bug observed
         # with certain tensor shapes in this project.
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0, foreach=False)
 
-        self.dense_optimizer.step()
-        if self.sparse_optimizer is not None:
-            self.sparse_optimizer.step()
+        if self.use_amp_scaler:
+            self.grad_scaler.step(self.dense_optimizer)
+            if self.sparse_optimizer is not None:
+                self.grad_scaler.step(self.sparse_optimizer)
+            self.grad_scaler.update()
+        else:
+            self.dense_optimizer.step()
+            if self.sparse_optimizer is not None:
+                self.sparse_optimizer.step()
+        self._step_dense_lr_scheduler()
 
         return loss.item()
 
@@ -559,7 +576,11 @@ class PCVRHyFormerRankingTrainer:
         label = device_batch['label']
 
         model_input = self._make_model_input(device_batch)
-        logits, _ = self.model.predict(model_input)  # (B, 1), (B, D)
+        with self._autocast_context():
+            if self.use_compile:
+                logits = self.forward_model(model_input)  # (B, 1)
+            else:
+                logits, _ = self.model.predict(model_input)  # (B, 1), (B, D)
         logits = logits.squeeze(-1)  # (B,)
 
-        return logits, label
+        return logits.float(), label
