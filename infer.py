@@ -72,6 +72,7 @@ _FALLBACK_MODEL_CFG = {
     'use_global_day_bucket': False,
     'use_global_seq_len_features': False,
     'use_dense_group_projector': False,
+    'use_user_dense_wide_logit': False,
     'use_dense_stat_log1p': False,
     'use_missing_indicators': False,
     'use_din_lite': False,

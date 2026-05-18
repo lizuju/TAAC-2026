@@ -12,10 +12,9 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --num_queries 2 \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
-    --use_seq_hash_embeddings \
-    --seq_hash_buckets 262144 \
     --use_global_time_features \
     --use_dense_group_projector \
+    --use_user_dense_wide_logit \
     --loss_type focal \
     --focal_alpha 0.25 \
     --focal_gamma 0.25 \

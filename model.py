@@ -1335,6 +1335,7 @@ class PCVRHyFormer(nn.Module):
         use_global_day_bucket: bool = False,
         use_global_seq_len_features: bool = False,
         use_dense_group_projector: bool = False,
+        use_user_dense_wide_logit: bool = False,
         use_dense_stat_log1p: bool = False,
         use_missing_indicators: bool = False,
         use_din_lite: bool = False,
@@ -1363,6 +1364,7 @@ class PCVRHyFormer(nn.Module):
         self.use_global_day_bucket = use_global_day_bucket
         self.use_global_seq_len_features = use_global_seq_len_features
         self.use_dense_group_projector = use_dense_group_projector
+        self.use_user_dense_wide_logit = use_user_dense_wide_logit
         self.use_dense_stat_log1p = use_dense_stat_log1p
         self.use_missing_indicators = use_missing_indicators
         self.use_din_lite = use_din_lite
@@ -1609,6 +1611,10 @@ class PCVRHyFormer(nn.Module):
             nn.Dropout(dropout_rate),
             nn.Linear(d_model, action_num)
         )
+        if use_user_dense_wide_logit and self.has_user_dense:
+            self.user_dense_wide_logit = nn.Linear(d_model, action_num)
+            nn.init.zeros_(self.user_dense_wide_logit.weight)
+            nn.init.zeros_(self.user_dense_wide_logit.bias)
 
         # Initialize parameters
         self._init_params()
@@ -1956,6 +1962,8 @@ class PCVRHyFormer(nn.Module):
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
+        if self.use_user_dense_wide_logit and user_dense_tok is not None:
+            logits = logits + self.user_dense_wide_logit(user_dense_tok.squeeze(1))
         return logits
 
     def predict(self, inputs: ModelInput) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -2006,4 +2014,6 @@ class PCVRHyFormer(nn.Module):
         output = self._add_global_seq_len_features(output, inputs.seq_lens, inputs.seq_data)
 
         logits = self.clsfier(output)
+        if self.use_user_dense_wide_logit and user_dense_tok is not None:
+            logits = logits + self.user_dense_wide_logit(user_dense_tok.squeeze(1))
         return logits, output
