@@ -17,7 +17,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --loss_type focal \
     --focal_alpha 0.25 \
     --focal_gamma 0.25 \
-    --seed 2024 \
+    --eval_every_n_steps 2000 \
     --num_workers 8 \
     "$@"
 
