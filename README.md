@@ -4,23 +4,23 @@
 
 本项目面向 Tencent UNI-REC Challenge 的广告推荐排序任务，目标是在匿名化用户行为序列、用户特征和 item 特征上预测目标转化行为。当前方案以 `PCVRHyFormer` 为主体模型，统一建模多域行为序列和非序列多字段特征，并通过逐轮单变量实验优化 public AUC。
 
-最高已验证提交为第十八轮：
+最高已验证提交为第三十轮：
 
 | 指标 | 数值 |
 | --- | ---: |
-| 训练后 AUC | `0.86788` |
-| 推理后 public AUC | `0.830596` |
-| 推理时间 | `205.4s` |
+| 训练后 AUC | `0.867879` |
+| 推理后 public AUC | `0.830964` |
+| 推理时间 | `403.25s` |
 
 实验采用标准以 public AUC 为准。推理时间只作为运行记录保留，不参与普通轮次的取舍判断；只有出现平台超时、任务失败或明显无法完成推理时，才把时间作为风险处理。
 
-相对第一轮 best baseline `0.812437`，public AUC 提升 `+0.018159`。相对第十五轮 best `0.829808`，第十八轮继续提升 `+0.000788`。
+相对第一轮 best baseline `0.812437`，public AUC 提升 `+0.018527`。相对第十五轮 best `0.829808`，第三十轮继续提升 `+0.001156`。相对第十八轮 best `0.830596`，第三十轮继续提升 `+0.000368`。
 
-第十六轮在第十五轮基础上只增加 `--use_missing_indicators`，用于显式建模缺失值模式。该轮 public AUC 为 `0.822428`，低于第十五轮，因此不采用。第十七轮在第十五轮基础上只增加 `--use_dense_stat_log1p`，用于压缩 `user_dense_feats_62-66` 的大尺度统计值，public AUC 为 `0.829444`，也低于第十五轮，因此不采用。第十八轮是专门分析提交：训练第十五轮 best 后自动运行模型消融 CDF 工具，同时本次提交 public AUC 达到新的 best。第十九轮按 CDF 推荐只把 `seq_c` 截断长度从 `512` 改为 `256`，public AUC 降到 `0.826961`，因此不采用。第二十轮只测试全局时间特征降权，public AUC 降到 `0.826417`，因此也不采用。第二十一轮只测试 dense AdamW 的 warmup + cosine 调度，public AUC 降到 `0.826405`，因此不采用。第二十二轮只测试将 `focal_alpha` 从 `0.25` 降到 `0.20`，public AUC 降到 `0.827277`，因此不采用。第二十三轮只测试删除高缺失 scalar int 特征，public AUC 降到 `0.825135`，因此不采用。第二十四轮直接重跑第十八轮 best，public AUC 为 `0.829233`，低于第十八轮，因此不覆盖最高分。第二十五轮只新增 hashed raw `item_id` 特征，public AUC 降到 `0.825602`，因此不采用。第二十六轮只新增 DIN-lite target-aware pooling，public AUC 降到 `0.824098`，因此不采用。第二十七轮只新增 skipped sequence hash embedding，public AUC 降到 `0.822743`，因此不采用。第二十八轮只新增 user dense wide logit 分支，public AUC 降到 `0.826948`，因此不采用。第二十九轮只改 `--seed 2024`，public AUC 降到 `0.815106`，因此不采用。第三十轮当前待测：第十八轮 best 上只新增 `--eval_every_n_steps 2000`。
+第十六轮在第十五轮基础上只增加 `--use_missing_indicators`，用于显式建模缺失值模式。该轮 public AUC 为 `0.822428`，低于第十五轮，因此不采用。第十七轮在第十五轮基础上只增加 `--use_dense_stat_log1p`，用于压缩 `user_dense_feats_62-66` 的大尺度统计值，public AUC 为 `0.829444`，也低于第十五轮，因此不采用。第十八轮是专门分析提交：训练第十五轮 best 后自动运行模型消融 CDF 工具，同时本次提交 public AUC 达到新的 best。第十九轮按 CDF 推荐只把 `seq_c` 截断长度从 `512` 改为 `256`，public AUC 降到 `0.826961`，因此不采用。第二十轮只测试全局时间特征降权，public AUC 降到 `0.826417`，因此也不采用。第二十一轮只测试 dense AdamW 的 warmup + cosine 调度，public AUC 降到 `0.826405`，因此不采用。第二十二轮只测试将 `focal_alpha` 从 `0.25` 降到 `0.20`，public AUC 降到 `0.827277`，因此不采用。第二十三轮只测试删除高缺失 scalar int 特征，public AUC 降到 `0.825135`，因此不采用。第二十四轮直接重跑第十八轮 best，public AUC 为 `0.829233`，低于第十八轮，因此不覆盖最高分。第二十五轮只新增 hashed raw `item_id` 特征，public AUC 降到 `0.825602`，因此不采用。第二十六轮只新增 DIN-lite target-aware pooling，public AUC 降到 `0.824098`，因此不采用。第二十七轮只新增 skipped sequence hash embedding，public AUC 降到 `0.822743`，因此不采用。第二十八轮只新增 user dense wide logit 分支，public AUC 降到 `0.826948`，因此不采用。第二十九轮只改 `--seed 2024`，public AUC 降到 `0.815106`，因此不采用。第三十轮只新增 `--eval_every_n_steps 2000`，public AUC 达到 `0.830964`，成为当前最高已验证提交。
 
 ## 当前最高分配置
 
-第十八轮最高分配置如下：
+第三十轮最高分配置如下：
 
 ```bash
 python3 -u "${SCRIPT_DIR}/train.py" \
@@ -35,11 +35,12 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --loss_type focal \
     --focal_alpha 0.25 \
     --focal_gamma 0.25 \
+    --eval_every_n_steps 2000 \
     --num_workers 8 \
     "$@"
 ```
 
-该配置是第十八轮最高已验证配置。当前 active 配置用于第三十轮待测，只在该最高分配置上新增 `--eval_every_n_steps 2000`，不叠加已验证掉分的 `valid_ratio=0.05`、`user_ns_tokens=4/item_ns_tokens=3`、`lr=0.0002`、`reinit_cardinality_threshold=100000`、`use_global_day_bucket`、`use_global_seq_len_features`、`use_missing_indicators`、`use_dense_stat_log1p`、`seq_c=256`、`global_time_scale=0.5`、`lr_scheduler=cosine`、`focal_alpha=0.20`、`drop_high_missing_scalar_ints`、`use_hashed_item_id`、`use_din_lite`、`use_seq_hash_embeddings`、`use_user_dense_wide_logit`、`seed=2024` 等参数，也不改 batch size、NS token 配比或 dense 分组结构。
+该配置是第三十轮最高已验证配置，只在第十八轮 best 上新增 `--eval_every_n_steps 2000`，不叠加已验证掉分的 `valid_ratio=0.05`、`user_ns_tokens=4/item_ns_tokens=3`、`lr=0.0002`、`reinit_cardinality_threshold=100000`、`use_global_day_bucket`、`use_global_seq_len_features`、`use_missing_indicators`、`use_dense_stat_log1p`、`seq_c=256`、`global_time_scale=0.5`、`lr_scheduler=cosine`、`focal_alpha=0.20`、`drop_high_missing_scalar_ints`、`use_hashed_item_id`、`use_din_lite`、`use_seq_hash_embeddings`、`use_user_dense_wide_logit`、`seed=2024` 等参数，也不改 batch size、NS token 配比或 dense 分组结构。
 
 ## 模型结构
 
@@ -235,7 +236,7 @@ Next run.sh candidate:
 | 15 | 增加 dense 分组 projector | `0.868160` | `0.829808` | `337.95` | 曾是 best |
 | 16 | 增加缺失值指示特征 | `0.866466` | `0.822428` | `186.53` | 低于第十五轮，不采用 |
 | 17 | 增加 dense 统计 log1p | `0.868440` | `0.829444` | `267.49` | 低于第十五轮，不采用 |
-| 18 | 训练后自动跑模型消融 CDF 分析 | `0.86788` | `0.830596` | `205.4` | 当前 best |
+| 18 | 训练后自动跑模型消融 CDF 分析 | `0.86788` | `0.830596` | `205.4` | 曾是 best |
 | 19 | CDF 推荐 `seq_c` 截断到 256 | `0.86777` | `0.826961` | `263.25` | 低于第十八轮，不采用 |
 | 20 | 全局时间特征降权到 `0.5` | `0.86799` | `0.826417` | `345.77` | 低于第十八轮，不采用 |
 | 21 | Dense AdamW warmup + cosine | `0.868498` | `0.826405` | `370.63` | 低于第十八轮，不采用 |
@@ -247,7 +248,7 @@ Next run.sh candidate:
 | 27 | skipped sequence hash embedding | `0.867848` | `0.822743` | `402.15` | 低于第十八轮，不采用 |
 | 28 | user dense wide logit | `0.867358` | `0.826948` | `299.26` | 低于第十八轮，不采用 |
 | 29 | seed 2024 重跑第十八轮 best | `0.866764` | `0.815106` | `297.51` | 低于第十八轮，不采用 |
-| 30 | step-level validation 2000 | 待测试 | 待测试 | 待测试 | 当前待测 |
+| 30 | step-level validation 2000 | `0.867879` | `0.830964` | `403.25` | 当前 best |
 
 已验证但不采用的方向：
 
@@ -307,4 +308,4 @@ python3 seq_truncation_ablation_cdf.py --max_batches 50
 2. 温和 focal loss 改善类别不均衡和难样本学习。
 3. dense 分组 projector 补上 user dense 内部语义分组，减少不同尺度特征混合建模造成的信息损失。
 
-第十六轮进一步尝试显式缺失值指示，但 public AUC 降到 `0.822428`，因此不作为最终方案。第十七轮继续尝试 dense 统计值 log1p 压缩，public AUC 为 `0.829444`，略低于第十五轮。第十八轮训练后自动分析提交给出了 `seq_c=256` 的下一步推荐，同时 public AUC 达到 `0.830596`，是当前最高已验证提交。第十九轮只测试该 CDF 推荐的序列截断长度，但 public AUC 降到 `0.826961`，因此恢复第十八轮 best。第二十轮只测试 `global_time_scale=0.5`，public AUC 降到 `0.826417`，说明降低全局时间特征强度没有带来收益。第二十一轮只测试 dense AdamW 的 warmup + cosine 调度，public AUC 降到 `0.826405`，因此不采用。第二十二轮只测试 `focal_alpha=0.20`，public AUC 降到 `0.827277`，因此不采用。第二十三轮只测试删除高缺失 scalar int 特征，public AUC 降到 `0.825135`，因此不采用。第二十四轮重跑第十八轮 best 得到 `0.829233`，低于最高记录，因此不覆盖第十八轮。第二十五轮只补 raw `item_id`，训练 AUC 升到 `0.86905`，但 public AUC 降到 `0.825602`，因此不采用。第二十六轮只测试 DIN-lite target-aware pooling，public AUC 降到 `0.824098`，因此恢复第十八轮 best。第二十七轮只测试 skipped sequence hash embedding，public AUC 降到 `0.822743`，因此恢复第十八轮 best。第二十八轮只测试 user dense wide logit，public AUC 降到 `0.826948`，因此恢复第十八轮 best。第二十九轮只测试 `--seed 2024`，public AUC 降到 `0.815106`，因此恢复第十八轮 best。第三十轮改测 step-level validation，只在第十八轮 best 上新增 `--eval_every_n_steps 2000`。
+第十六轮进一步尝试显式缺失值指示，但 public AUC 降到 `0.822428`，因此不作为最终方案。第十七轮继续尝试 dense 统计值 log1p 压缩，public AUC 为 `0.829444`，略低于第十五轮。第十八轮训练后自动分析提交给出了 `seq_c=256` 的下一步推荐，同时 public AUC 达到 `0.830596`，成为阶段最高已验证提交。第十九轮只测试该 CDF 推荐的序列截断长度，但 public AUC 降到 `0.826961`，因此恢复第十八轮 best。第二十轮只测试 `global_time_scale=0.5`，public AUC 降到 `0.826417`，说明降低全局时间特征强度没有带来收益。第二十一轮只测试 dense AdamW 的 warmup + cosine 调度，public AUC 降到 `0.826405`，因此不采用。第二十二轮只测试 `focal_alpha=0.20`，public AUC 降到 `0.827277`，因此不采用。第二十三轮只测试删除高缺失 scalar int 特征，public AUC 降到 `0.825135`，因此不采用。第二十四轮重跑第十八轮 best 得到 `0.829233`，低于最高记录，因此不覆盖第十八轮。第二十五轮只补 raw `item_id`，训练 AUC 升到 `0.86905`，但 public AUC 降到 `0.825602`，因此不采用。第二十六轮只测试 DIN-lite target-aware pooling，public AUC 降到 `0.824098`，因此恢复第十八轮 best。第二十七轮只测试 skipped sequence hash embedding，public AUC 降到 `0.822743`，因此恢复第十八轮 best。第二十八轮只测试 user dense wide logit，public AUC 降到 `0.826948`，因此恢复第十八轮 best。第二十九轮只测试 `--seed 2024`，public AUC 降到 `0.815106`，因此恢复第十八轮 best。第三十轮改测 step-level validation，只在第十八轮 best 上新增 `--eval_every_n_steps 2000`，public AUC 达到 `0.830964`，成为当前最高已验证提交。
