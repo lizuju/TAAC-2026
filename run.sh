@@ -1,4 +1,6 @@
 #!/bin/bash
+set -e
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
 
@@ -15,6 +17,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --loss_type focal \
     --focal_alpha 0.25 \
     --focal_gamma 0.25 \
+    --eval_every_n_steps 2000 \
     --num_workers 8 \
     "$@"
 

@@ -13,6 +13,9 @@ class ModelInput(NamedTuple):
     item_int_feats: torch.Tensor
     user_dense_feats: torch.Tensor
     item_dense_feats: torch.Tensor
+    user_int_missing_feats: torch.Tensor
+    item_int_missing_feats: torch.Tensor
+    user_dense_missing_feats: torch.Tensor
     timestamp: torch.Tensor
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
@@ -1247,6 +1250,47 @@ class DenseGroupProjector(nn.Module):
         return (stacked * weights).sum(dim=1)
 
 
+class DINLiteTargetAttention(nn.Module):
+    def __init__(self, d_model: int, num_sequences: int) -> None:
+        super().__init__()
+        self.target_norm = nn.LayerNorm(d_model)
+        self.score_mlp = nn.Sequential(
+            nn.Linear(d_model * 4, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, 1),
+        )
+        self.output_proj = nn.Sequential(
+            nn.Linear(num_sequences * d_model, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+        )
+        self.scale = nn.Parameter(torch.tensor(0.0))
+
+    def forward(
+        self,
+        item_ns: torch.Tensor,
+        seq_tokens_list: List[torch.Tensor],
+        seq_masks_list: List[torch.Tensor],
+    ) -> torch.Tensor:
+        target = self.target_norm(item_ns.mean(dim=1))
+        pooled_list = []
+        for seq_tokens, mask in zip(seq_tokens_list, seq_masks_list):
+            target_seq = target.unsqueeze(1).expand(-1, seq_tokens.shape[1], -1)
+            score_input = torch.cat([
+                seq_tokens,
+                target_seq,
+                seq_tokens * target_seq,
+                seq_tokens - target_seq,
+            ], dim=-1)
+            scores = self.score_mlp(score_input).squeeze(-1)
+            valid = ~mask
+            scores = scores.masked_fill(~valid, -1e9)
+            weights = torch.softmax(scores, dim=1) * valid.to(dtype=scores.dtype)
+            weights = weights / weights.sum(dim=1, keepdim=True).clamp(min=1e-6)
+            pooled_list.append((seq_tokens * weights.unsqueeze(-1)).sum(dim=1))
+        return self.scale * self.output_proj(torch.cat(pooled_list, dim=-1))
+
+
 class PCVRHyFormer(nn.Module):
     """PCVRHyFormer model for post-click conversion rate prediction.
 
@@ -1284,10 +1328,17 @@ class PCVRHyFormer(nn.Module):
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
+        use_seq_hash_embeddings: bool = False,
+        seq_hash_buckets: int = 262144,
         use_global_time_features: bool = False,
+        global_time_scale: float = 1.0,
         use_global_day_bucket: bool = False,
         use_global_seq_len_features: bool = False,
         use_dense_group_projector: bool = False,
+        use_user_dense_wide_logit: bool = False,
+        use_dense_stat_log1p: bool = False,
+        use_missing_indicators: bool = False,
+        use_din_lite: bool = False,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1306,11 +1357,23 @@ class PCVRHyFormer(nn.Module):
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
+        self.use_seq_hash_embeddings = use_seq_hash_embeddings
+        self.seq_hash_buckets = seq_hash_buckets
         self.use_global_time_features = use_global_time_features
+        self.global_time_scale = global_time_scale
         self.use_global_day_bucket = use_global_day_bucket
         self.use_global_seq_len_features = use_global_seq_len_features
         self.use_dense_group_projector = use_dense_group_projector
+        self.use_user_dense_wide_logit = use_user_dense_wide_logit
+        self.use_dense_stat_log1p = use_dense_stat_log1p
+        self.use_missing_indicators = use_missing_indicators
+        self.use_din_lite = use_din_lite
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.dense_stat_log1p_slices = [
+            (offset, length)
+            for fid, offset, length in (user_dense_feature_specs or [])
+            if fid in {62, 63, 64, 65, 66}
+        ]
 
         # ================== NS Tokens Construction ==================
 
@@ -1362,6 +1425,9 @@ class PCVRHyFormer(nn.Module):
         else:
             raise ValueError(f"Unknown ns_tokenizer_type: {ns_tokenizer_type}")
 
+        self.num_user_ns = num_user_ns
+        self.num_item_ns = num_item_ns
+
         # User dense feature projection (if available)
         self.has_user_dense = user_dense_dim > 0
         if self.has_user_dense:
@@ -1374,6 +1440,21 @@ class PCVRHyFormer(nn.Module):
             else:
                 self.user_dense_proj = nn.Sequential(
                     nn.Linear(user_dense_dim, d_model),
+                    nn.LayerNorm(d_model),
+                )
+
+        if use_missing_indicators:
+            self.user_int_missing_proj = nn.Sequential(
+                nn.Linear(len(user_int_feature_specs), num_user_ns * d_model),
+                nn.LayerNorm(num_user_ns * d_model),
+            )
+            self.item_int_missing_proj = nn.Sequential(
+                nn.Linear(len(item_int_feature_specs), num_item_ns * d_model),
+                nn.LayerNorm(num_item_ns * d_model),
+            )
+            if self.has_user_dense:
+                self.user_dense_missing_proj = nn.Sequential(
+                    nn.Linear(len(user_dense_feature_specs or []), d_model),
                     nn.LayerNorm(d_model),
                 )
 
@@ -1409,12 +1490,20 @@ class PCVRHyFormer(nn.Module):
             """Create embedding list, returning None for features skipped via
             emb_skip_threshold or with no vocab info (vs<=0)."""
             embs_raw = []
+            hash_flags = []
             for vs in vocab_sizes:
-                skip = int(vs) <= 0 or (emb_skip_threshold > 0 and int(vs) > emb_skip_threshold)
+                skipped_by_threshold = emb_skip_threshold > 0 and int(vs) > emb_skip_threshold
+                use_hash = use_seq_hash_embeddings and skipped_by_threshold
+                skip = int(vs) <= 0 or (skipped_by_threshold and not use_hash)
                 if skip:
                     embs_raw.append(None)
+                    hash_flags.append(False)
+                elif use_hash:
+                    embs_raw.append(nn.Embedding(seq_hash_buckets + 1, emb_dim, padding_idx=0))
+                    hash_flags.append(True)
                 else:
                     embs_raw.append(nn.Embedding(int(vs) + 1, emb_dim, padding_idx=0))
+                    hash_flags.append(False)
             module_list = nn.ModuleList([e for e in embs_raw if e is not None])
             # Map from position index to real index in module_list (-1 if skipped)
             index_map = []
@@ -1426,21 +1515,23 @@ class PCVRHyFormer(nn.Module):
                 else:
                     index_map.append(-1)
             is_id = [int(vs) > seq_id_threshold for vs in vocab_sizes]
-            return module_list, index_map, is_id
+            return module_list, index_map, is_id, hash_flags
 
         # ================== Dynamic Sequence Embeddings ==================
         self._seq_embs = nn.ModuleDict()
         self._seq_emb_index = {}    # domain -> index_map
         self._seq_is_id = {}        # domain -> is_id list
+        self._seq_hash_flags = {}   # domain -> hash embedding flags
         self._seq_vocab_sizes = {}  # domain -> vocab_sizes list
         self._seq_proj = nn.ModuleDict()
 
         for domain in self.seq_domains:
             vs = seq_vocab_sizes[domain]
-            embs, idx_map, is_id = _make_seq_embs(vs)
+            embs, idx_map, is_id, hash_flags = _make_seq_embs(vs)
             self._seq_embs[domain] = embs
             self._seq_emb_index[domain] = idx_map
             self._seq_is_id[domain] = is_id
+            self._seq_hash_flags[domain] = hash_flags
             self._seq_vocab_sizes[domain] = vs
             self._seq_proj[domain] = nn.Sequential(
                 nn.Linear(len(vs) * emb_dim, d_model),
@@ -1506,6 +1597,8 @@ class PCVRHyFormer(nn.Module):
                 nn.LayerNorm(d_model),
                 nn.SiLU(),
             )
+        if use_din_lite:
+            self.din_lite = DINLiteTargetAttention(d_model, self.num_sequences)
 
         # Dropout
         self.emb_dropout = nn.Dropout(dropout_rate)
@@ -1518,6 +1611,10 @@ class PCVRHyFormer(nn.Module):
             nn.Dropout(dropout_rate),
             nn.Linear(d_model, action_num)
         )
+        if use_user_dense_wide_logit and self.has_user_dense:
+            self.user_dense_wide_logit = nn.Linear(d_model, action_num)
+            nn.init.zeros_(self.user_dense_wide_logit.weight)
+            nn.init.zeros_(self.user_dense_wide_logit.bias)
 
         # Initialize parameters
         self._init_params()
@@ -1531,6 +1628,11 @@ class PCVRHyFormer(nn.Module):
                 f, t = _count_filtered(self._seq_vocab_sizes[domain], self._seq_emb_index[domain])
                 if f > 0:
                     logging.info(f"emb_skip_threshold={emb_skip_threshold}: {domain} skipped {f}/{t} features")
+                h = sum(1 for flag in self._seq_hash_flags[domain] if flag)
+                if h > 0:
+                    logging.info(
+                        f"use_seq_hash_embeddings: {domain} hashed {h}/{t} skipped features "
+                        f"with {seq_hash_buckets} buckets")
             for name, tokenizer in [
                 ("user_ns", self.user_ns_tokenizer),
                 ("item_ns", self.item_ns_tokenizer),
@@ -1639,6 +1741,7 @@ class PCVRHyFormer(nn.Module):
         proj: nn.Module,
         is_id: List[bool],
         emb_index: List[int],
+        hash_flags: List[bool],
         time_bucket_ids: torch.Tensor,
     ) -> torch.Tensor:
         """Embeds a sequence domain by concatenating sideinfo embeddings and projecting to d_model."""
@@ -1651,7 +1754,10 @@ class PCVRHyFormer(nn.Module):
                 emb_list.append(seq.new_zeros(B, L, self.emb_dim, dtype=torch.float))
             else:
                 emb = sideinfo_embs[real_idx]
-                e = emb(seq[:, i, :])  # (B, L, emb_dim)
+                ids = seq[:, i, :]
+                if hash_flags[i]:
+                    ids = torch.where(ids > 0, torch.remainder(ids, self.seq_hash_buckets) + 1, ids)
+                e = emb(ids)  # (B, L, emb_dim)
                 if is_id[i] and self.training:
                     e = self.seq_id_emb_dropout(e)
                 emb_list.append(e)
@@ -1741,7 +1847,7 @@ class PCVRHyFormer(nn.Module):
                 torch.sin(two_pi * week_phase),
                 torch.cos(two_pi * week_phase),
             ], dim=-1)
-            output = output + self.global_time_proj(time_feats)
+            output = output + self.global_time_scale * self.global_time_proj(time_feats)
         if self.use_global_day_bucket:
             day_ids = torch.div(timestamp.to(output.device), 86400, rounding_mode='floor').long()
             output = output + self.global_day_embedding(torch.remainder(day_ids, 512))
@@ -1764,15 +1870,61 @@ class PCVRHyFormer(nn.Module):
             len_feats.append(torch.log1p(lengths) / math.log1p(max_len))
         return output + self.global_seq_len_proj(torch.stack(len_feats, dim=-1))
 
+    def _add_missing_indicator_tokens(
+        self,
+        inputs: ModelInput,
+        user_ns: torch.Tensor,
+        item_ns: torch.Tensor,
+        user_dense_tok: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        if not self.use_missing_indicators:
+            return user_ns, item_ns, user_dense_tok
+
+        B = user_ns.shape[0]
+        user_missing = inputs.user_int_missing_feats.to(device=user_ns.device, dtype=torch.float32)
+        user_ns = user_ns + F.silu(
+            self.user_int_missing_proj(user_missing)
+        ).view(B, self.num_user_ns, self.d_model)
+
+        item_missing = inputs.item_int_missing_feats.to(device=item_ns.device, dtype=torch.float32)
+        item_ns = item_ns + F.silu(
+            self.item_int_missing_proj(item_missing)
+        ).view(B, self.num_item_ns, self.d_model)
+
+        if user_dense_tok is not None:
+            dense_missing = inputs.user_dense_missing_feats.to(
+                device=user_dense_tok.device, dtype=torch.float32)
+            user_dense_tok = user_dense_tok + F.silu(
+                self.user_dense_missing_proj(dense_missing)
+            ).unsqueeze(1)
+
+        return user_ns, item_ns, user_dense_tok
+
+    def _transform_user_dense_feats(self, user_dense_feats: torch.Tensor) -> torch.Tensor:
+        if not self.use_dense_stat_log1p or not self.dense_stat_log1p_slices:
+            return user_dense_feats
+
+        transformed = user_dense_feats.clone()
+        for offset, length in self.dense_stat_log1p_slices:
+            values = transformed[:, offset:offset + length]
+            transformed[:, offset:offset + length] = torch.log1p(torch.clamp(values, min=0.0))
+        return transformed
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
         user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
 
-        ns_parts = [user_ns]
+        user_dense_tok = None
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
+            user_dense_feats = self._transform_user_dense_feats(inputs.user_dense_feats)
+            user_dense_tok = F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)  # (B, 1, D)
+        user_ns, item_ns, user_dense_tok = self._add_missing_indicator_tokens(
+            inputs, user_ns, item_ns, user_dense_tok)
+
+        ns_parts = [user_ns]
+        if user_dense_tok is not None:
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:
@@ -1789,6 +1941,7 @@ class PCVRHyFormer(nn.Module):
                 inputs.seq_data[domain],
                 self._seq_embs[domain], self._seq_proj[domain],
                 self._seq_is_id[domain], self._seq_emb_index[domain],
+                self._seq_hash_flags[domain],
                 inputs.seq_time_buckets[domain])
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
@@ -1802,11 +1955,15 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=self.training
         )
+        if self.use_din_lite:
+            output = output + self.din_lite(item_ns, seq_tokens_list, seq_masks_list)
         output = self._add_global_time_features(output, inputs.timestamp)
         output = self._add_global_seq_len_features(output, inputs.seq_lens, inputs.seq_data)
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
+        if self.use_user_dense_wide_logit and user_dense_tok is not None:
+            logits = logits + self.user_dense_wide_logit(user_dense_tok.squeeze(1))
         return logits
 
     def predict(self, inputs: ModelInput) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1815,9 +1972,15 @@ class PCVRHyFormer(nn.Module):
         user_ns = self.user_ns_tokenizer(inputs.user_int_feats)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
 
-        ns_parts = [user_ns]
+        user_dense_tok = None
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
+            user_dense_feats = self._transform_user_dense_feats(inputs.user_dense_feats)
+            user_dense_tok = F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)
+        user_ns, item_ns, user_dense_tok = self._add_missing_indicator_tokens(
+            inputs, user_ns, item_ns, user_dense_tok)
+
+        ns_parts = [user_ns]
+        if user_dense_tok is not None:
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:
@@ -1833,6 +1996,7 @@ class PCVRHyFormer(nn.Module):
                 inputs.seq_data[domain],
                 self._seq_embs[domain], self._seq_proj[domain],
                 self._seq_is_id[domain], self._seq_emb_index[domain],
+                self._seq_hash_flags[domain],
                 inputs.seq_time_buckets[domain])
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
@@ -1844,8 +2008,12 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=False
         )
+        if self.use_din_lite:
+            output = output + self.din_lite(item_ns, seq_tokens_list, seq_masks_list)
         output = self._add_global_time_features(output, inputs.timestamp)
         output = self._add_global_seq_len_features(output, inputs.seq_lens, inputs.seq_data)
 
         logits = self.clsfier(output)
+        if self.use_user_dense_wide_logit and user_dense_tok is not None:
+            logits = logits + self.user_dense_wide_logit(user_dense_tok.squeeze(1))
         return logits, output

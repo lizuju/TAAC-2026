@@ -131,6 +131,10 @@ BUCKET_BOUNDARIES = np.array([
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
+HIGH_MISSING_USER_INT_FIDS = {86, 99, 100, 101, 102, 103, 109}
+HIGH_MISSING_ITEM_INT_FIDS = {83, 84, 85}
+HASHED_ITEM_ID_FID = 1000001
+
 
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
@@ -153,6 +157,9 @@ class PCVRParquetDataset(IterableDataset):
         row_group_range: Optional[Tuple[int, int]] = None,
         clip_vocab: bool = True,
         is_training: bool = True,
+        drop_high_missing_scalar_ints: bool = False,
+        use_hashed_item_id: bool = False,
+        item_id_hash_buckets: int = 524288,
     ) -> None:
         """
         Args:
@@ -188,6 +195,12 @@ class PCVRParquetDataset(IterableDataset):
         self.buffer_batches = buffer_batches
         self.clip_vocab = clip_vocab
         self.is_training = is_training
+        self.drop_high_missing_scalar_ints = drop_high_missing_scalar_ints
+        self.use_hashed_item_id = use_hashed_item_id
+        self.item_id_hash_buckets = item_id_hash_buckets
+        if self.use_hashed_item_id and self.item_id_hash_buckets < 1:
+            raise ValueError("item_id_hash_buckets must be positive")
+        self._hashed_item_id_offset: Optional[int] = None
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -218,6 +231,9 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_user_int = np.zeros((B, self.user_int_schema.total_dim), dtype=np.int64)
         self._buf_item_int = np.zeros((B, self.item_int_schema.total_dim), dtype=np.int64)
         self._buf_user_dense = np.zeros((B, self.user_dense_schema.total_dim), dtype=np.float32)
+        self._buf_user_int_missing = np.zeros((B, len(self._user_int_cols)), dtype=np.float32)
+        self._buf_item_int_missing = np.zeros((B, len(self._item_int_cols)), dtype=np.float32)
+        self._buf_user_dense_missing = np.zeros((B, len(self._user_dense_cols)), dtype=np.float32)
         self._buf_seq = {}
         self._buf_seq_tb = {}
         self._buf_seq_lens = {}
@@ -276,6 +292,15 @@ class PCVRParquetDataset(IterableDataset):
 
         # ---- user_int: [[fid, vocab_size, dim], ...] ----
         self._user_int_cols: List[List[int]] = raw['user_int']
+        if self.drop_high_missing_scalar_ints:
+            before = len(self._user_int_cols)
+            self._user_int_cols = [
+                col for col in self._user_int_cols
+                if not (col[0] in HIGH_MISSING_USER_INT_FIDS and col[2] == 1)
+            ]
+            logging.info(
+                f"drop_high_missing_scalar_ints: skipped {before - len(self._user_int_cols)} user scalar int features"
+            )
         self.user_int_schema: FeatureSchema = FeatureSchema()
         self.user_int_vocab_sizes: List[int] = []
         for fid, vs, dim in self._user_int_cols:
@@ -284,11 +309,30 @@ class PCVRParquetDataset(IterableDataset):
 
         # ---- item_int ----
         self._item_int_cols: List[List[int]] = raw['item_int']
+        if self.drop_high_missing_scalar_ints:
+            before = len(self._item_int_cols)
+            self._item_int_cols = [
+                col for col in self._item_int_cols
+                if not (col[0] in HIGH_MISSING_ITEM_INT_FIDS and col[2] == 1)
+            ]
+            logging.info(
+                f"drop_high_missing_scalar_ints: skipped {before - len(self._item_int_cols)} item scalar int features"
+            )
         self.item_int_schema: FeatureSchema = FeatureSchema()
         self.item_int_vocab_sizes: List[int] = []
         for fid, vs, dim in self._item_int_cols:
             self.item_int_schema.add(fid, dim)
             self.item_int_vocab_sizes.extend([vs] * dim)
+        if self.use_hashed_item_id:
+            self._hashed_item_id_offset = self.item_int_schema.total_dim
+            vocab_size = self.item_id_hash_buckets + 1
+            self._item_int_cols.append([HASHED_ITEM_ID_FID, vocab_size, 1])
+            self.item_int_schema.add(HASHED_ITEM_ID_FID, 1)
+            self.item_int_vocab_sizes.append(vocab_size)
+            logging.info(
+                f"use_hashed_item_id: added synthetic item int fid={HASHED_ITEM_ID_FID}, "
+                f"hash_buckets={self.item_id_hash_buckets}"
+            )
 
         # ---- user_dense: [[fid, dim], ...] ----
         self._user_dense_cols: List[List[int]] = raw['user_dense']
@@ -502,6 +546,37 @@ class PCVRParquetDataset(IterableDataset):
 
         return padded
 
+    def _null_mask(self, arrow_col: "pa.Array", B: int) -> "npt.NDArray[np.bool_]":
+        if arrow_col.null_count == 0:
+            return np.zeros(B, dtype=bool)
+        return arrow_col.is_null().to_numpy(zero_copy_only=False).astype(bool)
+
+    def _varlen_int_missing_mask(
+        self,
+        arrow_col: "pa.ListArray",
+        B: int,
+    ) -> "npt.NDArray[np.bool_]":
+        offsets = arrow_col.offsets.to_numpy()
+        values = arrow_col.values.to_numpy()
+        missing = self._null_mask(arrow_col, B)
+        for i in range(B):
+            start, end = int(offsets[i]), int(offsets[i + 1])
+            if end <= start or not np.any(values[start:end] > 0):
+                missing[i] = True
+        return missing
+
+    def _varlen_float_missing_mask(
+        self,
+        arrow_col: "pa.ListArray",
+        B: int,
+    ) -> "npt.NDArray[np.bool_]":
+        offsets = arrow_col.offsets.to_numpy()
+        missing = self._null_mask(arrow_col, B)
+        for i in range(B):
+            if int(offsets[i + 1]) <= int(offsets[i]):
+                missing[i] = True
+        return missing
+
     def _convert_batch(self, batch: "pa.RecordBatch") -> Dict[str, Any]:
         """Convert an Arrow RecordBatch into a training-ready dict of tensors."""
         B = batch.num_rows
@@ -522,11 +597,14 @@ class PCVRParquetDataset(IterableDataset):
         # model's 1-slot Embedding (created for vs=0) is never indexed out of
         # range.
         user_int = self._buf_user_int[:B]
+        user_int_missing = self._buf_user_int_missing[:B]
         user_int[:] = 0
-        for ci, dim, offset, vs in self._user_int_plan:
+        user_int_missing[:] = 0
+        for feature_idx, (ci, dim, offset, vs) in enumerate(self._user_int_plan):
             col = batch.column(ci)
             if dim == 1:
                 arr = col.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
+                user_int_missing[:, feature_idx] = self._null_mask(col, B) | (arr <= 0)
                 arr[arr <= 0] = 0
                 if vs > 0:
                     self._record_oob('user_int', ci, arr, vs)
@@ -534,6 +612,7 @@ class PCVRParquetDataset(IterableDataset):
                     arr[:] = 0
                 user_int[:, offset] = arr
             else:
+                user_int_missing[:, feature_idx] = self._varlen_int_missing_mask(col, B)
                 padded, _ = self._pad_varlen_int_column(col, dim, B)
                 if vs > 0:
                     self._record_oob('user_int', ci, padded, vs)
@@ -543,11 +622,24 @@ class PCVRParquetDataset(IterableDataset):
 
         # ---- item_int ----
         item_int = self._buf_item_int[:B]
+        item_int_missing = self._buf_item_int_missing[:B]
         item_int[:] = 0
-        for ci, dim, offset, vs in self._item_int_plan:
+        item_int_missing[:] = 0
+        for feature_idx, (ci, dim, offset, vs) in enumerate(self._item_int_plan):
+            if ci is None and self.use_hashed_item_id and offset == self._hashed_item_id_offset:
+                col = batch.column(self._col_idx['item_id'])
+                raw = col.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
+                missing = self._null_mask(col, B) | (raw <= 0)
+                hashed = np.zeros(B, dtype=np.int64)
+                valid = ~missing
+                hashed[valid] = np.remainder(raw[valid], self.item_id_hash_buckets) + 1
+                item_int_missing[:, feature_idx] = missing
+                item_int[:, offset] = hashed
+                continue
             col = batch.column(ci)
             if dim == 1:
                 arr = col.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
+                item_int_missing[:, feature_idx] = self._null_mask(col, B) | (arr <= 0)
                 arr[arr <= 0] = 0
                 if vs > 0:
                     self._record_oob('item_int', ci, arr, vs)
@@ -555,6 +647,7 @@ class PCVRParquetDataset(IterableDataset):
                     arr[:] = 0
                 item_int[:, offset] = arr
             else:
+                item_int_missing[:, feature_idx] = self._varlen_int_missing_mask(col, B)
                 padded, _ = self._pad_varlen_int_column(col, dim, B)
                 if vs > 0:
                     self._record_oob('item_int', ci, padded, vs)
@@ -564,9 +657,12 @@ class PCVRParquetDataset(IterableDataset):
 
         # ---- user_dense ----
         user_dense = self._buf_user_dense[:B]
+        user_dense_missing = self._buf_user_dense_missing[:B]
         user_dense[:] = 0
-        for ci, dim, offset in self._user_dense_plan:
+        user_dense_missing[:] = 0
+        for feature_idx, (ci, dim, offset) in enumerate(self._user_dense_plan):
             col = batch.column(ci)
+            user_dense_missing[:, feature_idx] = self._varlen_float_missing_mask(col, B)
             padded = self._pad_varlen_float_column(col, dim, B)
             user_dense[:, offset:offset + dim] = padded
 
@@ -575,6 +671,9 @@ class PCVRParquetDataset(IterableDataset):
             'user_dense_feats': torch.from_numpy(user_dense.copy()),
             'item_int_feats': torch.from_numpy(item_int.copy()),
             'item_dense_feats': torch.zeros(B, 0, dtype=torch.float32),
+            'user_int_missing_feats': torch.from_numpy(user_int_missing.copy()),
+            'item_int_missing_feats': torch.from_numpy(item_int_missing.copy()),
+            'user_dense_missing_feats': torch.from_numpy(user_dense_missing.copy()),
             'label': torch.from_numpy(labels),
             'timestamp': torch.from_numpy(timestamps),
             'user_id': user_ids,
@@ -681,6 +780,9 @@ def get_pcvr_data(
     seed: int = 42,
     clip_vocab: bool = True,
     seq_max_lens: Optional[Dict[str, int]] = None,
+    drop_high_missing_scalar_ints: bool = False,
+    use_hashed_item_id: bool = False,
+    item_id_hash_buckets: int = 524288,
     **kwargs: Any,
 ) -> Tuple[DataLoader, DataLoader, PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
@@ -729,6 +831,9 @@ def get_pcvr_data(
         buffer_batches=buffer_batches,
         row_group_range=(0, n_train_rgs),
         clip_vocab=clip_vocab,
+        drop_high_missing_scalar_ints=drop_high_missing_scalar_ints,
+        use_hashed_item_id=use_hashed_item_id,
+        item_id_hash_buckets=item_id_hash_buckets,
     )
 
     use_cuda = torch.cuda.is_available()
@@ -751,6 +856,9 @@ def get_pcvr_data(
         buffer_batches=0,
         row_group_range=(n_train_rgs, total_rgs),
         clip_vocab=clip_vocab,
+        drop_high_missing_scalar_ints=drop_high_missing_scalar_ints,
+        use_hashed_item_id=use_hashed_item_id,
+        item_id_hash_buckets=item_id_hash_buckets,
     )
     valid_loader = DataLoader(
         valid_dataset, batch_size=None,

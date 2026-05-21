@@ -56,6 +56,11 @@ def parse_args() -> argparse.Namespace:
                         help='Batch size for both training and validation')
     parser.add_argument('--lr', type=float, default=1e-4,
                         help='Learning rate for dense parameters (AdamW)')
+    parser.add_argument('--lr_scheduler', type=str, default='none',
+                        choices=['none', 'cosine'],
+                        help='Dense AdamW learning-rate scheduler')
+    parser.add_argument('--lr_warmup_ratio', type=float, default=0.0,
+                        help='Warmup ratio for dense AdamW scheduler')
     parser.add_argument('--num_epochs', type=int, default=999,
                         help='Maximum number of training epochs '
                              '(typically terminated earlier by early stopping)')
@@ -84,6 +89,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--seq_max_lens', type=str,
                         default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
+    parser.add_argument('--drop_high_missing_scalar_ints', action='store_true', default=False,
+                        help='Drop scalar int features whose demo missing rate exceeds 50 percent')
+    parser.add_argument('--use_hashed_item_id', action='store_true', default=False,
+                        help='Append hashed raw item_id as one extra item int feature')
+    parser.add_argument('--item_id_hash_buckets', type=int, default=524288,
+                        help='Number of non-padding hash buckets for --use_hashed_item_id')
 
     # Model hyperparameters.
     parser.add_argument('--d_model', type=int, default=64,
@@ -135,12 +146,22 @@ def parse_args() -> argparse.Namespace:
                         help='RoPE base frequency (default 10000)')
     parser.add_argument('--use_global_time_features', action='store_true', default=False,
                         help='Add cyclic global timestamp features to the final representation')
+    parser.add_argument('--global_time_scale', type=float, default=1.0,
+                        help='Scale applied to cyclic global timestamp features')
     parser.add_argument('--use_global_day_bucket', action='store_true', default=False,
                         help='Add a coarse absolute day bucket embedding from timestamp')
     parser.add_argument('--use_global_seq_len_features', action='store_true', default=False,
                         help='Add per-domain sequence length features to the final representation')
     parser.add_argument('--use_dense_group_projector', action='store_true', default=False,
                         help='Project semantic user dense groups before merging to one dense token')
+    parser.add_argument('--use_user_dense_wide_logit', action='store_true', default=False,
+                        help='Add a zero-initialized shallow logit branch from the user dense token')
+    parser.add_argument('--use_dense_stat_log1p', action='store_true', default=False,
+                        help='Apply log1p compression to positive user dense statistic features 62-66')
+    parser.add_argument('--use_missing_indicators', action='store_true', default=False,
+                        help='Add explicit missing-value indicator projections to existing tokens')
+    parser.add_argument('--use_din_lite', action='store_true', default=False,
+                        help='Add item-target-aware DIN-lite pooling over sequence tokens')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -181,6 +202,10 @@ def parse_args() -> argparse.Namespace:
                              'extra dropout(rate*2) during training to reduce overfitting. '
                              'Features at or below this threshold are treated as side-info '
                              'and receive no extra dropout.')
+    parser.add_argument('--use_seq_hash_embeddings', action='store_true', default=False,
+                        help='Hash sequence features skipped by emb_skip_threshold instead of zeroing them')
+    parser.add_argument('--seq_hash_buckets', type=int, default=262144,
+                        help='Hash buckets for --use_seq_hash_embeddings')
 
     _default_ns_groups = os.path.join(
         os.path.dirname(os.path.abspath(__file__)), 'ns_groups.json')
@@ -257,6 +282,9 @@ def main() -> None:
         buffer_batches=args.buffer_batches,
         seed=args.seed,
         seq_max_lens=seq_max_lens,
+        drop_high_missing_scalar_ints=args.drop_high_missing_scalar_ints,
+        use_hashed_item_id=args.use_hashed_item_id,
+        item_id_hash_buckets=args.item_id_hash_buckets,
     )
 
     # ---- NS groups ----
@@ -307,10 +335,17 @@ def main() -> None:
         "rope_base": args.rope_base,
         "emb_skip_threshold": args.emb_skip_threshold,
         "seq_id_threshold": args.seq_id_threshold,
+        "use_seq_hash_embeddings": args.use_seq_hash_embeddings,
+        "seq_hash_buckets": args.seq_hash_buckets,
         "use_global_time_features": args.use_global_time_features,
+        "global_time_scale": args.global_time_scale,
         "use_global_day_bucket": args.use_global_day_bucket,
         "use_global_seq_len_features": args.use_global_seq_len_features,
         "use_dense_group_projector": args.use_dense_group_projector,
+        "use_user_dense_wide_logit": args.use_user_dense_wide_logit,
+        "use_dense_stat_log1p": args.use_dense_stat_log1p,
+        "use_missing_indicators": args.use_missing_indicators,
+        "use_din_lite": args.use_din_lite,
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
@@ -353,6 +388,8 @@ def main() -> None:
         loss_type=args.loss_type,
         focal_alpha=args.focal_alpha,
         focal_gamma=args.focal_gamma,
+        lr_scheduler=args.lr_scheduler,
+        lr_warmup_ratio=args.lr_warmup_ratio,
         sparse_lr=args.sparse_lr,
         sparse_weight_decay=args.sparse_weight_decay,
         reinit_sparse_after_epoch=args.reinit_sparse_after_epoch,

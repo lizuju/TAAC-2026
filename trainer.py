@@ -8,6 +8,7 @@ import os
 import glob
 import shutil
 import logging
+import math
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -48,6 +49,8 @@ class PCVRHyFormerRankingTrainer:
         loss_type: str = 'bce',
         focal_alpha: float = 0.1,
         focal_gamma: float = 2.0,
+        lr_scheduler: str = 'none',
+        lr_warmup_ratio: float = 0.0,
         sparse_lr: float = 0.05,
         sparse_weight_decay: float = 0.0,
         reinit_sparse_after_epoch: int = 1,
@@ -100,6 +103,8 @@ class PCVRHyFormerRankingTrainer:
         self.loss_type: str = loss_type
         self.focal_alpha: float = focal_alpha
         self.focal_gamma: float = focal_gamma
+        self.lr_scheduler: str = lr_scheduler
+        self.lr_warmup_ratio: float = lr_warmup_ratio
         self.reinit_sparse_after_epoch: int = reinit_sparse_after_epoch
         self.reinit_cardinality_threshold: int = reinit_cardinality_threshold
         self.sparse_lr: float = sparse_lr
@@ -107,10 +112,42 @@ class PCVRHyFormerRankingTrainer:
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
         self.train_config: Optional[Dict[str, Any]] = train_config
+        self._dense_base_lrs = [group['lr'] for group in self.dense_optimizer.param_groups]
+        self._dense_lr_step = 0
+        self._dense_lr_total_steps = 0
+        self._dense_lr_warmup_steps = 0
+        if self.lr_scheduler == 'cosine':
+            schedule_epochs = min(self.num_epochs, max(1, self.early_stopping.patience * 2 + 2))
+            self._dense_lr_total_steps = max(1, len(self.train_loader) * schedule_epochs)
+            self._dense_lr_warmup_steps = int(self._dense_lr_total_steps * self.lr_warmup_ratio)
+            self._apply_dense_lr_scale(self._dense_lr_scale(0))
+            logging.info(
+                f"Dense lr scheduler=cosine, total_steps={self._dense_lr_total_steps}, "
+                f"warmup_steps={self._dense_lr_warmup_steps}, schedule_epochs={schedule_epochs}"
+            )
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
                      f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
+
+    def _dense_lr_scale(self, step: int) -> float:
+        if self.lr_scheduler != 'cosine':
+            return 1.0
+        if self._dense_lr_warmup_steps > 0 and step < self._dense_lr_warmup_steps:
+            return max(float(step + 1) / float(self._dense_lr_warmup_steps), 1e-8)
+        decay_steps = max(1, self._dense_lr_total_steps - self._dense_lr_warmup_steps)
+        progress = min(1.0, max(0.0, float(step - self._dense_lr_warmup_steps) / float(decay_steps)))
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    def _apply_dense_lr_scale(self, scale: float) -> None:
+        for group, base_lr in zip(self.dense_optimizer.param_groups, self._dense_base_lrs):
+            group['lr'] = base_lr * scale
+
+    def _step_dense_lr_scheduler(self) -> None:
+        if self.lr_scheduler != 'cosine':
+            return
+        self._dense_lr_step += 1
+        self._apply_dense_lr_scale(self._dense_lr_scale(self._dense_lr_step))
 
     def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
         """Build a checkpoint sub-directory name such as
@@ -394,6 +431,9 @@ class PCVRHyFormerRankingTrainer:
             item_int_feats=device_batch['item_int_feats'],
             user_dense_feats=device_batch['user_dense_feats'],
             item_dense_feats=device_batch['item_dense_feats'],
+            user_int_missing_feats=device_batch['user_int_missing_feats'],
+            item_int_missing_feats=device_batch['item_int_missing_feats'],
+            user_dense_missing_feats=device_batch['user_dense_missing_feats'],
             timestamp=device_batch['timestamp'],
             seq_data=seq_data,
             seq_lens=seq_lens,
@@ -425,6 +465,7 @@ class PCVRHyFormerRankingTrainer:
         self.dense_optimizer.step()
         if self.sparse_optimizer is not None:
             self.sparse_optimizer.step()
+        self._step_dense_lr_scheduler()
 
         return loss.item()
 
