@@ -268,17 +268,27 @@ def load_model_state_strict(
         raise e
 
 
-def get_ckpt_path() -> Optional[str]:
-    """Locate the first ``*.pt`` file inside the directory pointed at by
-    ``$MODEL_OUTPUT_PATH``. Returns ``None`` if no checkpoint is found.
-    """
-    ckpt_path = os.environ.get("MODEL_OUTPUT_PATH")
-    if not ckpt_path:
-        return None
-    for item in os.listdir(ckpt_path):
-        if item.endswith(".pt"):
-            return os.path.join(ckpt_path, item)
-    return None
+def get_ckpt_paths(model_dir: str, max_checkpoints: int) -> List[str]:
+    paths: List[str] = []
+    primary = os.path.join(model_dir, "model.pt")
+    if os.path.exists(primary):
+        paths.append(primary)
+    else:
+        for item in sorted(os.listdir(model_dir)):
+            if item.endswith(".pt") and not item.startswith("ensemble_model_"):
+                paths.append(os.path.join(model_dir, item))
+                break
+
+    for idx in range(1, max_checkpoints):
+        path = os.path.join(model_dir, f"ensemble_model_{idx}.pt")
+        if os.path.exists(path):
+            paths.append(path)
+
+    if max_checkpoints > 1 and len(paths) < max_checkpoints:
+        logging.warning(
+            f"infer_checkpoint_ensemble={max_checkpoints}, "
+            f"but only found {len(paths)} checkpoint snapshot(s)")
+    return paths
 
 
 def _batch_to_model_input(
@@ -378,16 +388,10 @@ def main() -> None:
         if os.path.exists(local_candidate):
             ns_groups_json = local_candidate
 
-    model = build_model(
-        test_dataset,
-        model_cfg=model_cfg,
-        ns_groups_json=ns_groups_json,
-        device=device,
-    )
-
     # ---- Strictly load weights ----
-    ckpt_path = get_ckpt_path()
-    if ckpt_path is None:
+    ensemble_size = int(train_config.get('infer_checkpoint_ensemble', 1))
+    ckpt_paths = get_ckpt_paths(model_dir, max(1, ensemble_size))
+    if not ckpt_paths:
         raise FileNotFoundError(
             f"No *.pt file found under MODEL_OUTPUT_PATH={model_dir!r}. "
             f"The directory contains: {os.listdir(model_dir) if model_dir and os.path.isdir(model_dir) else 'N/A'}. "
@@ -396,10 +400,6 @@ def main() -> None:
             "not persist model.pt — a symptom of a race between "
             "_remove_old_best_dirs and EarlyStopping.save_checkpoint."
         )
-    logging.info(f"Loading checkpoint from {ckpt_path}")
-    load_model_state_strict(model, ckpt_path, device)
-    model.eval()
-    logging.info("Model loaded successfully")
 
     test_loader = DataLoader(
         test_dataset,
@@ -409,24 +409,48 @@ def main() -> None:
         pin_memory=torch.cuda.is_available(),
     )
 
-    all_probs = []
+    prob_sums_by_user: Dict[Any, float] = {}
     all_user_ids = []
-    logging.info("Starting inference...")
+    logging.info(f"Starting inference with {len(ckpt_paths)} checkpoint snapshot(s)")
 
-    with torch.no_grad():
-        for batch_idx, batch in enumerate(test_loader):
-            model_input = _batch_to_model_input(batch, device)
-            user_ids = batch.get('user_id', [])
+    for model_idx, ckpt_path in enumerate(ckpt_paths, start=1):
+        model = build_model(
+            test_dataset,
+            model_cfg=model_cfg,
+            ns_groups_json=ns_groups_json,
+            device=device,
+        )
+        logging.info(f"Loading checkpoint {model_idx}/{len(ckpt_paths)} from {ckpt_path}")
+        load_model_state_strict(model, ckpt_path, device)
+        model.eval()
 
-            logits, _ = model.predict(model_input)
-            logits = logits.squeeze(-1)
-            probs = torch.sigmoid(logits).cpu().numpy()
-            all_probs.extend(probs.tolist())
-            all_user_ids.extend(user_ids)
+        with torch.no_grad():
+            for batch_idx, batch in enumerate(test_loader):
+                model_input = _batch_to_model_input(batch, device)
+                user_ids = batch.get('user_id', [])
 
-            if (batch_idx + 1) % 100 == 0:
-                logging.info(f"  Processed {(batch_idx + 1) * batch_size} samples")
+                logits, _ = model.predict(model_input)
+                logits = logits.squeeze(-1)
+                probs = torch.sigmoid(logits).cpu().numpy()
+                for user_id, prob in zip(user_ids, probs.tolist()):
+                    if model_idx == 1:
+                        all_user_ids.append(user_id)
+                        prob_sums_by_user[user_id] = float(prob)
+                    else:
+                        if user_id not in prob_sums_by_user:
+                            raise RuntimeError(
+                                f"Checkpoint ensemble user_id mismatch: {user_id}")
+                        prob_sums_by_user[user_id] += float(prob)
 
+                if (batch_idx + 1) % 100 == 0:
+                    logging.info(
+                        f"  Pass {model_idx}: processed {(batch_idx + 1) * batch_size} samples")
+
+        del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    all_probs = [prob_sums_by_user[user_id] / len(ckpt_paths) for user_id in all_user_ids]
     logging.info(f"Inference complete: {len(all_probs)} predictions")
 
     predictions = {

@@ -4,7 +4,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
 
-# ---- Active config: RankMixer NS tokenizer (round 30 best) ----
+# ---- Active config: round 34 checkpoint ensemble test (base = round 30 best) ----
 python3 -u "${SCRIPT_DIR}/train.py" \
     --ns_tokenizer_type rankmixer \
     --user_ns_tokens 5 \
@@ -18,9 +18,12 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --focal_alpha 0.25 \
     --focal_gamma 0.25 \
     --eval_every_n_steps 2000 \
-    --use_target_query_pool \
+    --infer_checkpoint_ensemble 2 \
     --num_workers 8 \
     "$@"
+
+# ---- Failed experiment: target-aware query pooling (round 33) ----
+# Adding --use_target_query_pool gave public AUC 0.818824, below round 30 best.
 
 # ---- Failed experiment: GroupNSTokenizer driven by ns_groups.json (round 32) ----
 # Public AUC 0.818765, below round 30 best. Kept only for reference.
