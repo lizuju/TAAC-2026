@@ -77,6 +77,7 @@ _FALLBACK_MODEL_CFG = {
     'use_dense_stat_log1p': False,
     'use_missing_indicators': False,
     'use_seq_recency_gate': False,
+    'use_seq_time_features_12': False,
     'use_seq_position_embedding': False,
     'use_seq_position_gate': False,
     'use_seq_content_time_pos_gate': False,
@@ -86,9 +87,16 @@ _FALLBACK_MODEL_CFG = {
     'use_rankmixer_token_gate': False,
     'use_final_ns_residual': False,
     'use_target_din_branch': False,
+    'use_raw_seq_din': False,
+    'ns_fid_order_mode': 'default',
+    'ns_fid_order_seed': 42,
+    'use_shared_block_loop': False,
+    'loop_num_loops': 2,
     'ns_tokenizer_type': 'rankmixer',
     'user_ns_tokens': 0,
     'item_ns_tokens': 0,
+    'use_attr_hit_features': False,
+    'use_ue_pair_fusion': False,
 }
 
 _FALLBACK_SEQ_MAX_LENS = 'seq_a:256,seq_b:256,seq_c:512,seq_d:512'
@@ -262,6 +270,7 @@ def build_model(
         seq_vocab_sizes=dataset.seq_domain_vocab_sizes,
         user_ns_groups=user_ns_groups,
         item_ns_groups=item_ns_groups,
+        user_int_schema_entries=list(dataset.user_int_schema.entries),
         **model_cfg,
     ).to(device)
 
@@ -317,6 +326,7 @@ def _batch_to_model_input(
     seq_data: Dict[str, torch.Tensor] = {}
     seq_lens: Dict[str, torch.Tensor] = {}
     seq_time_buckets: Dict[str, torch.Tensor] = {}
+    seq_time_feats: Dict[str, torch.Tensor] = {}
     for domain in seq_domains:
         seq_data[domain] = device_batch[domain]
         seq_lens[domain] = device_batch[f'{domain}_len']
@@ -324,7 +334,14 @@ def _batch_to_model_input(
         seq_time_buckets[domain] = device_batch.get(
             f'{domain}_time_bucket',
             torch.zeros(B, L, dtype=torch.long, device=device))
+        seq_time_feats[domain] = device_batch.get(
+            f'{domain}_time_feats',
+            torch.zeros(B, L, 12, dtype=torch.float32, device=device))
 
+    B_cur = device_batch['user_int_feats'].shape[0]
+    attr_hit_feats = device_batch.get(
+        'attr_hit_feats',
+        torch.zeros(B_cur, 0, dtype=torch.float32, device=device))
     return ModelInput(
         user_int_feats=device_batch['user_int_feats'],
         item_int_feats=device_batch['item_int_feats'],
@@ -337,6 +354,8 @@ def _batch_to_model_input(
         seq_data=seq_data,
         seq_lens=seq_lens,
         seq_time_buckets=seq_time_buckets,
+        seq_time_feats=seq_time_feats,
+        attr_hit_feats=attr_hit_feats,
     )
 
 
@@ -369,6 +388,8 @@ def main() -> None:
     batch_size = int(train_config.get('batch_size', _FALLBACK_BATCH_SIZE))
     num_workers = int(train_config.get('num_workers', _FALLBACK_NUM_WORKERS))
 
+    use_attr_hit = bool(train_config.get('use_attr_hit_features', False))
+    use_seq_time_features_12 = bool(train_config.get('use_seq_time_features_12', False))
     test_dataset = PCVRParquetDataset(
         parquet_path=data_dir,
         schema_path=schema_path,
@@ -377,6 +398,8 @@ def main() -> None:
         shuffle=False,
         buffer_batches=0,
         is_training=False,
+        use_attr_hit_features=use_attr_hit,
+        use_seq_time_features_12=use_seq_time_features_12,
     )
     total_test_samples = test_dataset.num_rows
     logging.info(f"Total test samples: {total_test_samples}")

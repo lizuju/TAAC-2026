@@ -2,6 +2,7 @@
 
 import logging
 import math
+import random
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -20,6 +21,8 @@ class ModelInput(NamedTuple):
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
     seq_time_buckets: dict  # {domain: tensor [B, L]}
+    seq_time_feats: dict  # {domain: tensor [B, L, 12]} when enabled, else zeros
+    attr_hit_feats: torch.Tensor  # (B, ATTR_HIT_DIM) or (B, 0) when disabled
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1125,6 +1128,9 @@ class RankMixerNSTokenizer(nn.Module):
         d_model: int,
         num_ns_tokens: int,
         emb_skip_threshold: int = 0,
+        fid_order_mode: str = 'default',
+        fid_order_seed: int = 42,
+        tokenizer_name: str = 'ns',
     ) -> None:
         """Initializes RankMixerNSTokenizer.
 
@@ -1135,6 +1141,14 @@ class RankMixerNSTokenizer(nn.Module):
             d_model: Output token dimension.
             num_ns_tokens: Number of NS tokens to produce (T segments).
             emb_skip_threshold: Skip embedding for features with vocab > threshold.
+            fid_order_mode: How to order fids inside the concat-then-split flow:
+                'default' = preserve the order in ``groups`` (legacy behavior);
+                'random' = deterministic random permutation seeded by
+                ``fid_order_seed``;
+                'semantic' = sort by fid index so adjacent schema slots stay
+                adjacent inside each chunk (boosts intra-chunk semantic locality).
+            fid_order_seed: Random seed for ``random`` mode (ignored otherwise).
+            tokenizer_name: Logging label only (e.g. ``user_ns``/``item_ns``).
         """
         super().__init__()
         self.feature_specs = feature_specs
@@ -1142,6 +1156,8 @@ class RankMixerNSTokenizer(nn.Module):
         self.emb_dim = emb_dim
         self.num_ns_tokens = num_ns_tokens
         self.emb_skip_threshold = emb_skip_threshold
+        self.fid_order_mode = fid_order_mode
+        self.fid_order_seed = fid_order_seed
 
         # One embedding table per fid (None if skipped by emb_skip_threshold
         # or if vocab_size <= 0 / no vocab info).
@@ -1172,6 +1188,27 @@ class RankMixerNSTokenizer(nn.Module):
         self.padded_total_dim = self.chunk_dim * num_ns_tokens
         self._pad_size = self.padded_total_dim - total_emb_dim
 
+        # Build the fid emission order. The legacy 'default' path walks groups
+        # in the given order, which is the only behavior validated by every
+        # prior experiment. The two new modes only reorder the emission
+        # sequence; they do not change which fids are emitted or how many
+        # tokens are produced.
+        default_order: List[int] = [fid_idx for group in groups for fid_idx in group]
+        if fid_order_mode == 'default':
+            emit_order = list(default_order)
+        elif fid_order_mode == 'random':
+            rng = random.Random(fid_order_seed)
+            emit_order = list(default_order)
+            rng.shuffle(emit_order)
+        elif fid_order_mode == 'semantic':
+            emit_order = sorted(default_order)
+        else:
+            raise ValueError(
+                f"Unknown fid_order_mode: {fid_order_mode!r}. "
+                f"Expected one of: 'default', 'random', 'semantic'."
+            )
+        self._fid_emit_order: List[int] = emit_order
+
         # Per-chunk projection: chunk_dim -> d_model with LayerNorm
         self.token_projs = nn.ModuleList([
             nn.Sequential(
@@ -1182,9 +1219,11 @@ class RankMixerNSTokenizer(nn.Module):
         ])
 
         logging.info(
-            f"RankMixerNSTokenizer: {total_num_fids} fids, "
+            f"RankMixerNSTokenizer[{tokenizer_name}]: {total_num_fids} fids, "
             f"total_emb_dim={total_emb_dim}, chunk_dim={self.chunk_dim}, "
-            f"num_ns_tokens={num_ns_tokens}, pad={self._pad_size}"
+            f"num_ns_tokens={num_ns_tokens}, pad={self._pad_size}, "
+            f"fid_order_mode={fid_order_mode}, "
+            f"fid_order_seed={fid_order_seed if fid_order_mode == 'random' else 'n/a'}"
         )
 
     def forward(self, int_feats: torch.Tensor) -> torch.Tensor:
@@ -1196,25 +1235,28 @@ class RankMixerNSTokenizer(nn.Module):
         Returns:
             (B, num_ns_tokens, d_model) tensor.
         """
-        # 1. Embed all fids in group order → flat cat
+        # 1. Embed all fids in the configured emission order → flat cat.
+        # The order is determined once at __init__ from fid_order_mode and
+        # is independent of self.groups so that 'random'/'semantic' modes
+        # can override the legacy group walk without touching downstream
+        # consumers of self.groups.
         all_embs = []
-        for group in self.groups:
-            for fid_idx in group:
-                vs, offset, length = self.feature_specs[fid_idx]
-                emb_real_idx = self._emb_index[fid_idx]
-                if emb_real_idx == -1:
-                    fid_emb = int_feats.new_zeros(int_feats.shape[0], self.emb_dim)
+        for fid_idx in self._fid_emit_order:
+            vs, offset, length = self.feature_specs[fid_idx]
+            emb_real_idx = self._emb_index[fid_idx]
+            if emb_real_idx == -1:
+                fid_emb = int_feats.new_zeros(int_feats.shape[0], self.emb_dim)
+            else:
+                emb_layer = self.embs[emb_real_idx]
+                if length == 1:
+                    fid_emb = emb_layer(int_feats[:, offset].long())
                 else:
-                    emb_layer = self.embs[emb_real_idx]
-                    if length == 1:
-                        fid_emb = emb_layer(int_feats[:, offset].long())
-                    else:
-                        vals = int_feats[:, offset:offset + length].long()
-                        emb_all = emb_layer(vals)
-                        mask = (vals != 0).float().unsqueeze(-1)
-                        count = mask.sum(dim=1).clamp(min=1)
-                        fid_emb = (emb_all * mask).sum(dim=1) / count
-                all_embs.append(fid_emb)
+                    vals = int_feats[:, offset:offset + length].long()
+                    emb_all = emb_layer(vals)
+                    mask = (vals != 0).float().unsqueeze(-1)
+                    count = mask.sum(dim=1).clamp(min=1)
+                    fid_emb = (emb_all * mask).sum(dim=1) / count
+            all_embs.append(fid_emb)
 
         cat_emb = torch.cat(all_embs, dim=-1)  # (B, total_emb_dim)
 
@@ -1229,6 +1271,201 @@ class RankMixerNSTokenizer(nn.Module):
             tokens.append(F.silu(proj(chunk)).unsqueeze(1))  # (B, 1, d_model)
 
         return torch.cat(tokens, dim=1)  # (B, num_ns_tokens, d_model)
+
+
+class UEPairFusion(nn.Module):
+    """Element-wise (int, dense) pair fusion for user_*_feats_{62-66, 89-91}.
+
+    Official schema description::
+
+        user_int_feats_62:   [1, 2, 3]
+        user_dense_feats_62: [10.5, 20, 15.5]
+
+    The two arrays are aligned element by element: ``int[i]`` is a category
+    id, ``dense[i]`` is a per-element statistic for that exact category
+    (dwell time, score, probability, ...). The default model treats the int
+    side (RankMixerNSTokenizer) and dense side (DenseGroupProjector) as two
+    independent groups, so the per-position coupling has to be learned
+    implicitly through the backbone.
+
+    This module fuses them explicitly per position::
+
+        for pair fid (62..66, 89..91):
+            int_emb[i] = Embedding[fid](int_vals[i])            # (B, L, emb_dim)
+            dense[i]   = signed_log1p(dense_vals[i]) if fid in LOG1P_FIDS
+                         else dense_vals[i]
+            stat[i]    = SiLU(Linear(1, emb_dim)(dense[i]))     # (B, L, emb_dim)
+            gate[i]    = sigmoid(Linear(2*emb_dim, emb_dim)
+                                 (concat(int_emb[i], stat[i]))) # (B, L, emb_dim)
+            fused[i]   = gate[i] * int_emb[i]
+                         + (1 - gate[i]) * stat[i]
+        pair_repr = masked_mean(fused over i where int_vals[i] != 0)
+
+    All pairs are concatenated and projected to one d_model vector that is
+    added onto ``user_dense_tok``. The caller is expected to zero out the
+    paired int/dense columns in the regular NS / dense paths to avoid
+    double counting; see ``PCVRHyFormer._build_ns_and_seq_tokens``.
+
+    Initialization: because the paired columns are zeroed out of the legacy
+    paths, this module is the model's only access to those features. The
+    output Linear is therefore initialized normally (xavier_normal_), NOT
+    zero-init. The corresponding flag must be off-by-default at the CLI so
+    that disabling it cleanly recovers the baseline architecture.
+    """
+
+    PAIR_FIDS: Tuple[int, ...] = (62, 63, 64, 65, 66, 89, 90, 91)
+    LOG1P_FIDS = frozenset({89, 90, 91})
+
+    def __init__(
+        self,
+        user_int_schema_entries: List[Tuple[int, int, int]],
+        user_int_feature_specs: List[Tuple[int, int, int]],
+        user_dense_feature_specs: List[Tuple[int, int, int]],
+        emb_dim: int,
+        d_model: int,
+    ) -> None:
+        super().__init__()
+        self.emb_dim = emb_dim
+        self.d_model = d_model
+
+        # ``user_int_schema_entries`` is parallel to ``user_int_feature_specs``:
+        # element i in the former gives (fid, offset, length); element i in
+        # the latter gives (vocab_size, offset, length). Walk them together
+        # so we can recover vocab per fid in a single pass.
+        int_pos_by_fid: dict = {}
+        int_vocab_by_fid: dict = {}
+        for i, (fid, offset, length) in enumerate(user_int_schema_entries):
+            int_pos_by_fid[fid] = (offset, length)
+            int_vocab_by_fid[fid] = int(user_int_feature_specs[i][0])
+
+        dense_pos_by_fid = {fid: (offset, length)
+                            for fid, offset, length in user_dense_feature_specs}
+
+        # Only keep pairs that exist in BOTH schemas. The int and dense
+        # lengths must agree (official schema guarantees element-wise
+        # alignment); when they disagree we conservatively take the min and
+        # log a warning so the issue surfaces.
+        self.active_pairs: List[Tuple[int, int, int, int, int, int]] = []
+        for fid in self.PAIR_FIDS:
+            if fid in int_pos_by_fid and fid in dense_pos_by_fid:
+                int_off, int_len = int_pos_by_fid[fid]
+                dense_off, dense_len = dense_pos_by_fid[fid]
+                length = min(int_len, dense_len)
+                if int_len != dense_len:
+                    logging.warning(
+                        f"UEPairFusion fid {fid}: int_len={int_len} != "
+                        f"dense_len={dense_len}; using min={length} for "
+                        f"per-position fusion."
+                    )
+                self.active_pairs.append(
+                    (fid, int_off, int_len, dense_off, dense_len, length)
+                )
+            elif fid in int_pos_by_fid or fid in dense_pos_by_fid:
+                logging.warning(
+                    f"UEPairFusion: fid {fid} only present on one side; "
+                    f"skipping this pair."
+                )
+
+        if not self.active_pairs:
+            logging.warning("UEPairFusion: no active pairs found; module is a no-op.")
+            self._dummy = nn.Parameter(torch.zeros(1), requires_grad=False)
+            self.embs = nn.ModuleList()
+            self.dense_projs = nn.ModuleList()
+            self.gates = nn.ModuleList()
+            self.out_proj = None
+            self.vocab_by_fid = {}
+            return
+
+        self.vocab_by_fid = {fid: int(int_vocab_by_fid[fid])
+                             for fid, *_ in self.active_pairs}
+
+        # Per-pair: independent embedding (vocab + 1 with padding_idx=0),
+        # per-position dense projection (1 scalar -> emb_dim), and gate MLP.
+        self.embs = nn.ModuleList()
+        self.dense_projs = nn.ModuleList()
+        self.gates = nn.ModuleList()
+        for fid, *_ in self.active_pairs:
+            vocab = self.vocab_by_fid[fid]
+            self.embs.append(
+                nn.Embedding(vocab + 1, emb_dim, padding_idx=0)
+            )
+            self.dense_projs.append(nn.Sequential(
+                nn.Linear(1, emb_dim),  # scalar per position -> emb_dim
+                nn.SiLU(),
+            ))
+            self.gates.append(nn.Linear(2 * emb_dim, emb_dim))
+
+        # Output projection: cat of all pair_repr -> d_model.
+        fused_dim = len(self.active_pairs) * emb_dim
+        self.out_proj = nn.Sequential(
+            nn.Linear(fused_dim, d_model),
+            nn.LayerNorm(d_model),
+        )
+
+        for emb in self.embs:
+            nn.init.xavier_normal_(emb.weight.data)
+            emb.weight.data[0, :] = 0
+
+        logging.info(
+            f"UEPairFusion: {len(self.active_pairs)} pairs active "
+            f"(fids={[p[0] for p in self.active_pairs]}, "
+            f"lengths={[p[5] for p in self.active_pairs]}); "
+            f"fused_dim={fused_dim} -> d_model={d_model}; "
+            f"replacement mode (paired columns must be zeroed in the regular path)."
+        )
+
+    @property
+    def is_noop(self) -> bool:
+        return self.out_proj is None
+
+    @staticmethod
+    def _signed_log1p(x: torch.Tensor) -> torch.Tensor:
+        """``sign(x) * log1p(|x|)`` — preserves the sign and compresses scale."""
+        return torch.sign(x) * torch.log1p(torch.abs(x))
+
+    def forward(
+        self,
+        user_int_feats: torch.Tensor,
+        user_dense_feats: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute the fused pair token.
+
+        Returns ``(B, d_model)``. When no active pairs exist, returns a zero
+        tensor so the caller can add it unconditionally.
+        """
+        B = user_int_feats.shape[0]
+        if self.is_noop:
+            return user_int_feats.new_zeros((B, self.d_model), dtype=torch.float)
+
+        pieces: List[torch.Tensor] = []
+        for k, (fid, int_off, _int_len, dense_off, _dense_len, length) in enumerate(
+            self.active_pairs
+        ):
+            # Slice the aligned region. The int side is read as integer ids,
+            # the dense side as float scalars; both have shape (B, length).
+            int_vals = user_int_feats[:, int_off:int_off + length].long()
+            dense_vals = user_dense_feats[:, dense_off:dense_off + length].float()
+            if fid in self.LOG1P_FIDS:
+                dense_vals = self._signed_log1p(dense_vals)
+
+            int_emb = self.embs[k](int_vals)                       # (B, L, emb_dim)
+            stat = self.dense_projs[k](dense_vals.unsqueeze(-1))   # (B, L, emb_dim)
+
+            gate = torch.sigmoid(self.gates[k](
+                torch.cat([int_emb, stat], dim=-1)
+            ))                                                     # (B, L, emb_dim)
+            fused = gate * int_emb + (1.0 - gate) * stat           # (B, L, emb_dim)
+
+            # Masked mean pool over the length axis; positions with int=0
+            # (padding) contribute nothing. If a row has no valid positions,
+            # the count is clamped to 1 so we just return zeros for that row.
+            mask = (int_vals != 0).float().unsqueeze(-1)           # (B, L, 1)
+            count = mask.sum(dim=1).clamp(min=1)                   # (B, 1)
+            pair_repr = (fused * mask).sum(dim=1) / count          # (B, emb_dim)
+            pieces.append(pair_repr)
+
+        cat = torch.cat(pieces, dim=-1)  # (B, fused_dim)
+        return self.out_proj(cat)        # (B, d_model)
 
 
 class DenseGroupProjector(nn.Module):
@@ -1491,6 +1728,7 @@ class PCVRHyFormer(nn.Module):
         use_dense_stat_log1p: bool = False,
         use_missing_indicators: bool = False,
         use_seq_recency_gate: bool = False,
+        use_seq_time_features_12: bool = False,
         use_seq_position_embedding: bool = False,
         use_seq_position_gate: bool = False,
         use_seq_content_time_pos_gate: bool = False,
@@ -1500,10 +1738,25 @@ class PCVRHyFormer(nn.Module):
         use_rankmixer_token_gate: bool = False,
         use_final_ns_residual: bool = False,
         use_target_din_branch: bool = False,
+        # A1: RankMixer fid emission order (only used when ns_tokenizer_type='rankmixer')
+        ns_fid_order_mode: str = 'default',
+        ns_fid_order_seed: int = 42,
+        # --use_raw_seq_din: when True and use_target_din_branch=True, DIN
+        # attends to pre-encoder embeddings instead of curr_seqs.
+        use_raw_seq_din: bool = False,
+        # S2: shared-block loop with process supervision
+        use_shared_block_loop: bool = False,
+        loop_num_loops: int = 2,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
         item_ns_tokens: int = 0,
+        # A2: EDA-confirmed attribute hard-hit residual
+        use_attr_hit_features: bool = False,
+        # UE Pair Fusion: explicit (int, dense) gating for paired columns
+        # 62-66 and 89-91. Requires ``user_int_schema_entries`` (with fids).
+        use_ue_pair_fusion: bool = False,
+        user_int_schema_entries: Optional[List[Tuple[int, int, int]]] = None,
     ) -> None:
         super().__init__()
 
@@ -1526,6 +1779,7 @@ class PCVRHyFormer(nn.Module):
         self.use_dense_stat_log1p = use_dense_stat_log1p
         self.use_missing_indicators = use_missing_indicators
         self.use_seq_recency_gate = use_seq_recency_gate and num_time_buckets > 0
+        self.use_seq_time_features_12 = bool(use_seq_time_features_12)
         self.use_seq_position_embedding = use_seq_position_embedding
         self.use_seq_position_gate = use_seq_position_gate
         self.use_seq_content_time_pos_gate = (
@@ -1537,7 +1791,14 @@ class PCVRHyFormer(nn.Module):
         self.use_rankmixer_token_gate = use_rankmixer_token_gate
         self.use_final_ns_residual = use_final_ns_residual
         self.use_target_din_branch = use_target_din_branch
+        self.use_raw_seq_din = use_raw_seq_din and use_target_din_branch
+        self.use_shared_block_loop = use_shared_block_loop
+        self.loop_num_loops = max(1, int(loop_num_loops))
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.ns_fid_order_mode = ns_fid_order_mode
+        self.ns_fid_order_seed = ns_fid_order_seed
+        self.use_attr_hit_features = use_attr_hit_features
+        self.use_ue_pair_fusion = bool(use_ue_pair_fusion)
         self.dense_stat_log1p_slices = [
             (offset, length)
             for fid, offset, length in (user_dense_feature_specs or [])
@@ -1579,6 +1840,9 @@ class PCVRHyFormer(nn.Module):
                 d_model=d_model,
                 num_ns_tokens=user_ns_tokens,
                 emb_skip_threshold=emb_skip_threshold,
+                fid_order_mode=ns_fid_order_mode,
+                fid_order_seed=ns_fid_order_seed,
+                tokenizer_name='user_ns',
             )
             num_user_ns = user_ns_tokens
 
@@ -1589,6 +1853,11 @@ class PCVRHyFormer(nn.Module):
                 d_model=d_model,
                 num_ns_tokens=item_ns_tokens,
                 emb_skip_threshold=emb_skip_threshold,
+                fid_order_mode=ns_fid_order_mode,
+                # Use a different sub-seed so user_ns / item_ns get
+                # independent random permutations under 'random' mode.
+                fid_order_seed=ns_fid_order_seed + 1,
+                tokenizer_name='item_ns',
             )
             num_item_ns = item_ns_tokens
         else:
@@ -1712,6 +1981,13 @@ class PCVRHyFormer(nn.Module):
                     hidden_mult=2,
                     dropout=dropout_rate,
                 )
+        if self.use_seq_time_features_12:
+            self.seq_time_feat_proj = nn.Sequential(
+                nn.Linear(12, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+            )
+            self.seq_time_feat_scale = nn.Parameter(torch.tensor(0.0))
         if use_seq_position_embedding:
             self.seq_position_embedding = nn.Embedding(
                 seq_position_max_len + 1, d_model, padding_idx=0)
@@ -1734,7 +2010,11 @@ class PCVRHyFormer(nn.Module):
             hidden_mult=hidden_mult,
         )
 
-        # MultiSeqHyFormerBlock stack
+        # MultiSeqHyFormerBlock stack.
+        # In shared-block loop mode we materialize exactly one block and reuse
+        # it ``loop_num_loops`` times in forward to get parameter sharing and
+        # process supervision; ``num_hyformer_blocks`` is ignored in that mode.
+        num_block_modules = 1 if self.use_shared_block_loop else num_hyformer_blocks
         self.blocks = nn.ModuleList([
             MultiSeqHyFormerBlock(
                 d_model=d_model,
@@ -1751,8 +2031,13 @@ class PCVRHyFormer(nn.Module):
                 use_hstu_u_gate=use_hstu_u_gate,
                 use_rankmixer_token_gate=use_rankmixer_token_gate,
             )
-            for _ in range(num_hyformer_blocks)
+            for _ in range(num_block_modules)
         ])
+        if self.use_shared_block_loop:
+            logging.info(
+                f"Shared-block loop enabled: 1 MultiSeqHyFormerBlock reused for "
+                f"{self.loop_num_loops} loops (num_hyformer_blocks={num_hyformer_blocks} ignored)."
+            )
 
         # ================== RoPE ==================
         if use_rope:
@@ -1797,6 +2082,41 @@ class PCVRHyFormer(nn.Module):
                 nn.LayerNorm(d_model),
                 nn.SiLU(),
             )
+
+        # A2: attribute hard-hit residual projection (zero-init → starts as no-op)
+        if use_attr_hit_features:
+            from dataset import ATTR_HIT_DIM as _AHD
+            self.attr_hit_proj = nn.Linear(_AHD, d_model)
+            nn.init.zeros_(self.attr_hit_proj.weight)
+            nn.init.zeros_(self.attr_hit_proj.bias)
+
+        # UE Pair Fusion: explicit (int, dense) gate on 62-66 / 89-91.
+        # Sliceing offsets used to zero out the corresponding columns before
+        # they enter the standard NS / dense paths (avoids double counting).
+        self.ue_pair_int_slices: List[Tuple[int, int]] = []
+        self.ue_pair_dense_slices: List[Tuple[int, int]] = []
+        if self.use_ue_pair_fusion:
+            if user_int_schema_entries is None:
+                raise ValueError(
+                    "use_ue_pair_fusion=True requires user_int_schema_entries "
+                    "(list of (fid, offset, length))."
+                )
+            self.ue_pair_fusion = UEPairFusion(
+                user_int_schema_entries=user_int_schema_entries,
+                user_int_feature_specs=user_int_feature_specs,
+                user_dense_feature_specs=(user_dense_feature_specs or []),
+                emb_dim=emb_dim,
+                d_model=d_model,
+            )
+            for (fid, int_off, int_len, dense_off, dense_len, _length) in (
+                self.ue_pair_fusion.active_pairs
+            ):
+                # Zero out the FULL int and dense column ranges in the
+                # regular paths, not just the aligned head ``length``: any
+                # padding slots beyond ``length`` should also be silenced so
+                # the legacy NS / dense paths cannot pick up stale values.
+                self.ue_pair_int_slices.append((int_off, int_len))
+                self.ue_pair_dense_slices.append((dense_off, dense_len))
 
         # Dropout
         self.emb_dropout = nn.Dropout(dropout_rate)
@@ -1934,6 +2254,7 @@ class PCVRHyFormer(nn.Module):
         is_id: List[bool],
         emb_index: List[int],
         time_bucket_ids: torch.Tensor,
+        time_feats: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Embeds a sequence domain by concatenating sideinfo embeddings and projecting to d_model."""
         B, S, L = seq.shape
@@ -1955,6 +2276,10 @@ class PCVRHyFormer(nn.Module):
         # Add time bucket embedding (all-zero ids produce zero vectors via padding_idx=0)
         if self.num_time_buckets > 0:
             token_emb = token_emb + self.time_embedding(time_bucket_ids)
+        if self.use_seq_time_features_12 and time_feats is not None:
+            token_emb = token_emb + self.seq_time_feat_scale * self.seq_time_feat_proj(
+                time_feats.to(device=token_emb.device, dtype=token_emb.dtype)
+            )
         if self.use_seq_position_embedding:
             pos_ids = _make_seq_position_ids(
                 token_emb,
@@ -1982,27 +2307,109 @@ class PCVRHyFormer(nn.Module):
         idx = torch.arange(max_len, device=device).unsqueeze(0)  # (1, max_len)
         return idx >= seq_len.unsqueeze(1)  # (B, max_len)
 
+    def _compute_output_from_state(
+        self,
+        curr_qs: list,
+        curr_ns: torch.Tensor,
+        curr_seqs: list,
+        curr_masks: list,
+        raw_seq_tokens_list: list,
+        raw_seq_masks_list: list,
+    ) -> torch.Tensor:
+        """Materialize the per-loop output tensor.
+
+        Concatenates the per-domain query tokens, applies the optional
+        final-NS residual and the optional DIN branch (which may attend to
+        raw pre-encoder embeddings when ``use_raw_seq_din`` is enabled).
+        """
+        B = curr_qs[0].shape[0]
+        all_q = torch.cat(curr_qs, dim=1)  # (B, Nq*S, D)
+        output = all_q.view(B, -1)  # (B, Nq*S*D)
+        output = self.output_proj(output)  # (B, D)
+        if self.use_final_ns_residual:
+            ns_output = self.final_ns_proj(curr_ns.mean(dim=1))
+            output = output + self.final_ns_scale * ns_output
+        if self.use_target_din_branch:
+            item_start = self.num_user_ns + (1 if self.has_user_dense else 0)
+            item_end = item_start + self.num_item_ns
+            item_target = curr_ns[:, item_start:item_end, :].mean(dim=1)
+            if self.use_raw_seq_din:
+                # Attend on pre-encoder embeddings: each position still maps
+                # to a single original behavior, which preserves DIN's
+                # "candidate selects a concrete history slot" semantics.
+                din_seqs = raw_seq_tokens_list
+                din_masks = raw_seq_masks_list
+            else:
+                din_seqs = curr_seqs
+                din_masks = curr_masks
+            din_output = self.target_din_branch(item_target, din_seqs, din_masks)
+            output = output + self.target_din_scale * din_output
+
+        return output
+
+    def _finalize_to_logits(
+        self,
+        output: torch.Tensor,
+        inputs: "ModelInput",
+    ) -> torch.Tensor:
+        """Apply global-time / seq-length residuals, then classify."""
+        output = self._add_global_time_features(output, inputs.timestamp)
+        output = self._add_global_seq_len_features(
+            output, inputs.seq_lens, inputs.seq_data
+        )
+        return self.clsfier(output)
+
     def _run_multi_seq_blocks(
         self,
         q_tokens_list: list,
         ns_tokens: torch.Tensor,
         seq_tokens_list: list,
         seq_masks_list: list,
-        apply_dropout: bool = True
-    ) -> torch.Tensor:
-        """Runs the multi-sequence block stack with dropout and output projection."""
+        apply_dropout: bool = True,
+        inputs: Optional["ModelInput"] = None,
+        return_aux_logits: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, List[torch.Tensor]]]:
+        """Run the multi-sequence block stack and produce the final output.
+
+        Two modes:
+        - Stack mode (default): walks ``self.blocks`` in order, exactly the
+          legacy behavior.
+        - Shared-block loop mode (``self.use_shared_block_loop=True``):
+          reuses ``self.blocks[0]`` for ``self.loop_num_loops`` rounds.
+
+        When ``return_aux_logits=True`` the method additionally emits a
+        list of per-round classification logits for every round *except* the
+        last one (the last round becomes the main supervision logit and is
+        returned via the normal forward path). ``inputs`` is required in
+        this case so that global-time / classifier can run per-loop.
+        """
         if apply_dropout:
             q_tokens_list = [self.emb_dropout(q) for q in q_tokens_list]
             ns_tokens = self.emb_dropout(ns_tokens)
             seq_tokens_list = [self.emb_dropout(s) for s in seq_tokens_list]
 
+        # Cache pre-block state so DIN/raw_seq_din can reference embeddings
+        # that have NOT been mutated by the encoder + cross-attn loop.
+        raw_seq_tokens_list = list(seq_tokens_list)
+        raw_seq_masks_list = list(seq_masks_list)
+
+        if self.use_shared_block_loop:
+            num_iters = self.loop_num_loops
+        else:
+            num_iters = len(self.blocks)
+
         curr_qs = q_tokens_list
         curr_ns = ns_tokens
-        curr_seqs = seq_tokens_list
-        curr_masks = seq_masks_list
+        curr_seqs = list(seq_tokens_list)
+        curr_masks = list(seq_masks_list)
 
-        for block in self.blocks:
-            # Precompute RoPE cos/sin for each sequence
+        aux_logits_list: List[torch.Tensor] = []
+
+        for k in range(num_iters):
+            # In loop mode we reuse blocks[0]; in stack mode we walk blocks[k].
+            block = self.blocks[0] if self.use_shared_block_loop else self.blocks[k]
+            # Precompute RoPE cos/sin for each sequence (lengths may shrink
+            # after a LongerEncoder pass, so this must be re-done per loop).
             rope_cos_list = None
             rope_sin_list = None
             if self.rotary_emb is not None:
@@ -2024,21 +2431,31 @@ class PCVRHyFormer(nn.Module):
                 rope_sin_list=rope_sin_list,
             )
 
-        # Output: concatenate all sequences' Q tokens then project via MLP
-        B = curr_qs[0].shape[0]
-        all_q = torch.cat(curr_qs, dim=1)  # (B, Nq*S, D)
-        output = all_q.view(B, -1)  # (B, Nq*S*D)
-        output = self.output_proj(output)  # (B, D)
-        if self.use_final_ns_residual:
-            ns_output = self.final_ns_proj(curr_ns.mean(dim=1))
-            output = output + self.final_ns_scale * ns_output
-        if self.use_target_din_branch:
-            item_start = self.num_user_ns + (1 if self.has_user_dense else 0)
-            item_end = item_start + self.num_item_ns
-            item_target = curr_ns[:, item_start:item_end, :].mean(dim=1)
-            din_output = self.target_din_branch(item_target, curr_seqs, curr_masks)
-            output = output + self.target_din_scale * din_output
+            is_last = (k == num_iters - 1)
+            # Process supervision only fires in shared-block loop mode.
+            # In stack mode aux_logits_list stays empty, so the baseline
+            # ``--num_hyformer_blocks=2`` behavior is fully preserved.
+            collect_aux = (
+                return_aux_logits and self.use_shared_block_loop and not is_last
+            )
+            if collect_aux:
+                assert inputs is not None, (
+                    "return_aux_logits=True requires inputs (for global-time "
+                    "features and the classifier head)."
+                )
+                output_k = self._compute_output_from_state(
+                    curr_qs, curr_ns, curr_seqs, curr_masks,
+                    raw_seq_tokens_list, raw_seq_masks_list,
+                )
+                aux_logits_list.append(self._finalize_to_logits(output_k, inputs))
 
+        output = self._compute_output_from_state(
+            curr_qs, curr_ns, curr_seqs, curr_masks,
+            raw_seq_tokens_list, raw_seq_masks_list,
+        )
+
+        if return_aux_logits:
+            return output, aux_logits_list
         return output
 
     def _add_global_time_features(
@@ -2123,69 +2540,69 @@ class PCVRHyFormer(nn.Module):
             transformed[:, offset:offset + length] = torch.log1p(torch.clamp(values, min=0.0))
         return transformed
 
-    def forward(self, inputs: ModelInput) -> torch.Tensor:
-        """Runs the forward pass of the PCVRHyFormer model."""
-        # 1. NS tokens: grouped projection
-        user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
-        item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
+    def _build_ns_and_seq_tokens(
+        self, inputs: ModelInput
+    ) -> Tuple[torch.Tensor, List[torch.Tensor], List[torch.Tensor], List[torch.Tensor]]:
+        """Tokenize NS + per-domain sequences once and return all reusable parts.
 
-        user_dense_tok = None
-        if self.has_user_dense:
-            user_dense_feats = self._transform_user_dense_feats(inputs.user_dense_feats)
-            user_dense_tok = F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)  # (B, 1, D)
-        user_ns, item_ns, user_dense_tok = self._add_missing_indicator_tokens(
-            inputs, user_ns, item_ns, user_dense_tok)
+        Returns:
+            ns_tokens: (B, num_ns, D)
+            seq_tokens_list: per-domain pre-encoder token embeddings
+            seq_masks_list: per-domain padding masks aligned with the above
+            q_tokens_list: per-domain query tokens
+        """
+        # UE Pair Fusion path: compute paired (int, dense) fusion from the
+        # ORIGINAL inputs, then zero out the paired columns in BOTH int and
+        # dense inputs so the regular NS / dense paths cannot double count
+        # the same signal. The fusion result is added as a zero-init residual
+        # to user_dense_tok below.
+        ue_pair_residual: Optional[torch.Tensor] = None
+        user_int_feats_in = inputs.user_int_feats
+        user_dense_feats_in = inputs.user_dense_feats
+        if self.use_ue_pair_fusion and not self.ue_pair_fusion.is_noop:
+            ue_pair_residual = self.ue_pair_fusion(
+                user_int_feats_in, user_dense_feats_in
+            )
+            # Mask out the paired int columns (zero -> embedding padding_idx=0).
+            user_int_feats_in = user_int_feats_in.clone()
+            for off, ln in self.ue_pair_int_slices:
+                user_int_feats_in[:, off:off + ln] = 0
+            # Mask out the paired dense columns (zero contributions to Linear).
+            user_dense_feats_in = user_dense_feats_in.clone()
+            for off, ln in self.ue_pair_dense_slices:
+                user_dense_feats_in[:, off:off + ln] = 0.0
 
-        ns_parts = [user_ns]
-        if user_dense_tok is not None:
-            ns_parts.append(user_dense_tok)
-        ns_parts.append(item_ns)
-        if self.has_item_dense:
-            item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)  # (B, 1, D)
-            ns_parts.append(item_dense_tok)
-
-        ns_tokens = torch.cat(ns_parts, dim=1)  # (B, num_ns, D)
-
-        # 2. Embed each sequence domain (dynamic)
-        seq_tokens_list = []
-        seq_masks_list = []
-        for domain in self.seq_domains:
-            tokens = self._embed_seq_domain(
-                inputs.seq_data[domain],
-                self._seq_embs[domain], self._seq_proj[domain],
-                self._seq_is_id[domain], self._seq_emb_index[domain],
-                inputs.seq_time_buckets[domain])
-            seq_tokens_list.append(tokens)
-            mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
-            seq_masks_list.append(mask)
-
-        # 3. Generate independent Q tokens per sequence via MultiSeqQueryGenerator
-        q_tokens_list = self.query_generator(ns_tokens, seq_tokens_list, seq_masks_list)
-
-        # 4. Dropout + MultiSeqHyFormerBlock stack + output projection
-        output = self._run_multi_seq_blocks(
-            q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
-            apply_dropout=self.training
-        )
-        output = self._add_global_time_features(output, inputs.timestamp)
-        output = self._add_global_seq_len_features(output, inputs.seq_lens, inputs.seq_data)
-
-        # 5. Classifier
-        logits = self.clsfier(output)  # (B, action_num)
-        return logits
-
-    def predict(self, inputs: ModelInput) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Runs inference without dropout, returning both logits and embeddings."""
-        # Reuses forward logic but without dropout
-        user_ns = self.user_ns_tokenizer(inputs.user_int_feats)
+        user_ns = self.user_ns_tokenizer(user_int_feats_in)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
 
         user_dense_tok = None
         if self.has_user_dense:
-            user_dense_feats = self._transform_user_dense_feats(inputs.user_dense_feats)
+            user_dense_feats = self._transform_user_dense_feats(user_dense_feats_in)
             user_dense_tok = F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)
+        if ue_pair_residual is not None:
+            residual = ue_pair_residual.to(
+                dtype=user_ns.dtype, device=user_ns.device
+            ).unsqueeze(1)  # (B, 1, D)
+            if user_dense_tok is not None:
+                user_dense_tok = user_dense_tok + residual
+            else:
+                # Fallback: add onto user_ns[:, :1, :] when user_dense is absent.
+                user_ns = torch.cat(
+                    [user_ns[:, :1, :] + residual, user_ns[:, 1:, :]], dim=1
+                )
         user_ns, item_ns, user_dense_tok = self._add_missing_indicator_tokens(
             inputs, user_ns, item_ns, user_dense_tok)
+
+        # A2: add attribute hard-hit residual to user_dense_tok (or user_ns[:,0] as fallback).
+        if self.use_attr_hit_features and inputs.attr_hit_feats.shape[-1] > 0:
+            attr_delta = self.attr_hit_proj(
+                inputs.attr_hit_feats.to(dtype=user_ns.dtype, device=user_ns.device)
+            ).unsqueeze(1)  # (B, 1, D)
+            if user_dense_tok is not None:
+                user_dense_tok = user_dense_tok + attr_delta
+            else:
+                user_ns = torch.cat(
+                    [user_ns[:, :1, :] + attr_delta, user_ns[:, 1:, :]], dim=1)
 
         ns_parts = [user_ns]
         if user_dense_tok is not None:
@@ -2194,29 +2611,70 @@ class PCVRHyFormer(nn.Module):
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)
             ns_parts.append(item_dense_tok)
-
         ns_tokens = torch.cat(ns_parts, dim=1)
 
-        seq_tokens_list = []
-        seq_masks_list = []
+        seq_tokens_list: List[torch.Tensor] = []
+        seq_masks_list: List[torch.Tensor] = []
         for domain in self.seq_domains:
             tokens = self._embed_seq_domain(
                 inputs.seq_data[domain],
                 self._seq_embs[domain], self._seq_proj[domain],
                 self._seq_is_id[domain], self._seq_emb_index[domain],
-                inputs.seq_time_buckets[domain])
+                inputs.seq_time_buckets[domain],
+                inputs.seq_time_feats.get(domain))
             seq_tokens_list.append(tokens)
-            mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
+            mask = self._make_padding_mask(
+                inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
 
         q_tokens_list = self.query_generator(ns_tokens, seq_tokens_list, seq_masks_list)
+        return ns_tokens, seq_tokens_list, seq_masks_list, q_tokens_list
+
+    def forward(self, inputs: ModelInput) -> torch.Tensor:
+        """Runs the forward pass of the PCVRHyFormer model."""
+        ns_tokens, seq_tokens_list, seq_masks_list, q_tokens_list = (
+            self._build_ns_and_seq_tokens(inputs))
 
         output = self._run_multi_seq_blocks(
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
-            apply_dropout=False
+            apply_dropout=self.training,
+        )
+        return self._finalize_to_logits(output, inputs)
+
+    def forward_train(
+        self, inputs: ModelInput
+    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        """Training-time forward that also exposes per-loop auxiliary logits.
+
+        Always returns ``(final_logits, aux_logits_list)``. When
+        ``use_shared_block_loop`` is False (or ``loop_num_loops <= 1``),
+        ``aux_logits_list`` is empty and the result matches ``forward``.
+        """
+        ns_tokens, seq_tokens_list, seq_masks_list, q_tokens_list = (
+            self._build_ns_and_seq_tokens(inputs))
+
+        result = self._run_multi_seq_blocks(
+            q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
+            apply_dropout=self.training,
+            inputs=inputs,
+            return_aux_logits=True,
+        )
+        # In return_aux_logits=True branch we always get a tuple.
+        output, aux_logits_list = result  # type: ignore[misc]
+        final_logits = self._finalize_to_logits(output, inputs)
+        return final_logits, aux_logits_list
+
+    def predict(self, inputs: ModelInput) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Runs inference without dropout, returning both logits and the
+        pre-classifier feature vector."""
+        ns_tokens, seq_tokens_list, seq_masks_list, q_tokens_list = (
+            self._build_ns_and_seq_tokens(inputs))
+
+        output = self._run_multi_seq_blocks(
+            q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
+            apply_dropout=False,
         )
         output = self._add_global_time_features(output, inputs.timestamp)
         output = self._add_global_seq_len_features(output, inputs.seq_lens, inputs.seq_data)
-
         logits = self.clsfier(output)
         return logits, output

@@ -9,17 +9,16 @@ import glob
 import shutil
 import logging
 import math
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
-from tqdm import tqdm
 from sklearn.metrics import roc_auc_score
 
-from utils import sigmoid_focal_loss, EarlyStopping
+from utils import sigmoid_focal_loss, EarlyStopping, EMA, SWA
 from model import ModelInput
 
 
@@ -60,11 +59,27 @@ class PCVRHyFormerRankingTrainer:
         schema_path: Optional[str] = None,
         ns_groups_path: Optional[str] = None,
         eval_every_n_steps: int = 0,
+        log_every_n_steps: int = 200,
         train_config: Optional[Dict[str, Any]] = None,
         use_amp: bool = False,
         amp_dtype: str = 'bf16',
         use_compile: bool = False,
         compile_mode: str = 'default',
+        # S1: pairwise ranking auxiliary loss
+        use_pairwise_ranking_loss: bool = False,
+        pairwise_ranking_weight: float = 0.1,
+        pairwise_ranking_margin: float = 1.0,
+        pairwise_ranking_num_pairs: int = 0,
+        # S2: per-loop process supervision weight on auxiliary logits
+        loop_aux_loss_weight: float = 0.3,
+        # S3: weight averaging (EMA + SWA). Both produce a single output
+        # checkpoint and are therefore competition-compliant.
+        use_ema: bool = False,
+        ema_decay: float = 0.999,
+        ema_start_step: int = 0,
+        use_swa: bool = False,
+        swa_start_step: int = 0,
+        swa_freq: int = 100,
     ) -> None:
         self.model: nn.Module = model
         self.forward_model: nn.Module = model
@@ -116,7 +131,11 @@ class PCVRHyFormerRankingTrainer:
         self.sparse_weight_decay: float = sparse_weight_decay
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
+        self.log_every_n_steps: int = max(0, int(log_every_n_steps))
         self.train_config: Optional[Dict[str, Any]] = train_config
+        self._last_train_auc_recent: Optional[float] = None
+        self._last_train_loss_recent: Optional[float] = None
+        self._last_eval_stats: Dict[str, float] = {}
         self.use_amp = bool(use_amp and str(device).startswith('cuda') and torch.cuda.is_available())
         self.amp_dtype = torch.bfloat16 if amp_dtype == 'bf16' else torch.float16
         self.use_amp_scaler = bool(self.use_amp and amp_dtype == 'fp16')
@@ -151,9 +170,149 @@ class PCVRHyFormerRankingTrainer:
                 f"warmup_steps={self._dense_lr_warmup_steps}, schedule_epochs={schedule_epochs}"
             )
 
+        # Auxiliary losses.
+        self.use_pairwise_ranking_loss: bool = bool(use_pairwise_ranking_loss)
+        self.pairwise_ranking_weight: float = float(pairwise_ranking_weight)
+        self.pairwise_ranking_margin: float = float(pairwise_ranking_margin)
+        # ``num_pairs <= 0`` -> dynamically use min(num_pos, num_neg) per batch.
+        self.pairwise_ranking_num_pairs: int = int(pairwise_ranking_num_pairs)
+        self.loop_aux_loss_weight: float = float(loop_aux_loss_weight)
+        # ``forward_train`` is added by PCVRHyFormer; trainer uses it when
+        # available to also receive per-loop auxiliary logits.
+        self._has_forward_train: bool = hasattr(model, 'forward_train')
+
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
                      f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
+        logging.info(
+            f"Aux losses: pairwise_ranking={self.use_pairwise_ranking_loss} "
+            f"(w={self.pairwise_ranking_weight}, margin={self.pairwise_ranking_margin}, "
+            f"num_pairs={self.pairwise_ranking_num_pairs}), "
+            f"loop_aux_loss_weight={self.loop_aux_loss_weight}"
+        )
+
+        # ---- Weight averaging (EMA / SWA) ----
+        # EMA: maintained online every step; valid runs against EMA weights and
+        # ``EarlyStopping`` automatically persists the EMA snapshot, so the
+        # final checkpoint on disk is already an EMA checkpoint (compliant).
+        # SWA: accumulated only after ``swa_start_step`` to avoid polluting
+        # the average with early-training noise. Compared against the EMA/best
+        # checkpoint at the end of training; winner overwrites the on-disk best.
+        self.use_ema: bool = bool(use_ema)
+        self.ema_decay: float = float(ema_decay)
+        # EMA is created lazily in _train_step on the first step at or after
+        # ema_start_step. Shadow is seeded from the model at that moment, so
+        # random-init weights never contaminate the average.
+        self._ema_start_step: int = max(0, int(ema_start_step))
+        self.ema: Optional[EMA] = None
+        self._ema_initialized: bool = False
+        self.use_swa: bool = bool(use_swa)
+        self.swa_start_step: int = int(swa_start_step)
+        self.swa_freq: int = max(1, int(swa_freq))
+        self.swa: Optional[SWA] = SWA(model) if self.use_swa else None
+        logging.info(
+            f"Weight averaging: ema={self.use_ema} (decay={self.ema_decay}), "
+            f"swa={self.use_swa} (start_step={self.swa_start_step}, freq={self.swa_freq})"
+        )
+        logging.info(f"Training diagnostics: log_every_n_steps={self.log_every_n_steps}")
+
+        # Diagnostic state: per-epoch summary + sparse emb leaderboard.
+        self._last_sparse_norm_top5: List[Tuple[str, float]] = []
+        self._epoch_history: List[Dict[str, Any]] = []
+        self._epoch_start_step: int = 0
+        self._epoch_start_time: float = 0.0
+
+        # Pre-training summary: parameter / dataset breakdown for quick eyeballing.
+        self._log_pretraining_summary()
+
+    def _log_pretraining_summary(self) -> None:
+        """One-shot summary printed right after trainer init.
+
+        Sparse vs dense parameter counts; embedding tables; loader sizes;
+        rough initial sparse embedding norm so later epochs can be compared.
+        """
+        try:
+            sparse_params = self.model.get_sparse_params()
+            dense_params = self.model.get_dense_params()
+        except Exception:  # noqa: BLE001
+            sparse_params, dense_params = [], list(self.model.parameters())
+
+        sparse_param_count = sum(p.numel() for p in sparse_params)
+        dense_param_count = sum(p.numel() for p in dense_params)
+        total = sparse_param_count + dense_param_count
+        sparse_ratio = sparse_param_count / max(total, 1) * 100.0
+
+        emb_count = 0
+        emb_rows = 0
+        init_norms: List[float] = []
+        for module in self.model.modules():
+            if isinstance(module, nn.Embedding):
+                emb_count += 1
+                emb_rows += module.num_embeddings
+                w = module.weight.detach().float()
+                init_norms.append(float(w.norm(dim=1).mean().cpu().item()))
+
+        try:
+            train_batches = len(self.train_loader)
+            valid_batches = len(self.valid_loader)
+        except Exception:  # noqa: BLE001
+            train_batches, valid_batches = -1, -1
+
+        logging.info(
+            "=" * 30 + " Pre-Training Summary " + "=" * 30
+        )
+        logging.info(
+            f"Params total={total:,}, sparse={sparse_param_count:,} ({sparse_ratio:.1f}%), "
+            f"dense={dense_param_count:,}"
+        )
+        logging.info(
+            f"Embedding tables={emb_count}, total rows={emb_rows:,}, "
+            f"init mean row-norm avg={float(np.mean(init_norms)) if init_norms else 0.0:.4f}, "
+            f"max={float(np.max(init_norms)) if init_norms else 0.0:.4f}"
+        )
+        logging.info(
+            f"Train batches/epoch={train_batches}, valid batches={valid_batches}"
+        )
+        logging.info(
+            f"Regularization | sparse_weight_decay={self.sparse_weight_decay}, "
+            f"focal_alpha={self.focal_alpha}, focal_gamma={self.focal_gamma}"
+        )
+        logging.info("=" * 80)
+
+    def _log_epoch_summary_table(self) -> None:
+        """Print every epoch's valid AUC / loss / gap as a final table.
+
+        Distribution-shift signature: train_recent steadily up while valid
+        plateaus or drops; train_valid_gap goes from negative -> positive.
+        """
+        if not self._epoch_history:
+            return
+        logging.info("=" * 30 + " Per-Epoch Summary " + "=" * 30)
+        header = (
+            f"{'epoch':>5} | {'step':>6} | {'val_auc':>9} | {'val_loss':>9} | "
+            f"{'train_recent':>13} | {'gap':>8} | "
+            f"{'pos_prob':>9} | {'neg_prob':>9} | "
+            f"{'emb_mean':>9} | {'emb_max':>9} | "
+            f"{'sec':>5}"
+        )
+        logging.info(header)
+        logging.info("-" * len(header))
+        for entry in self._epoch_history:
+            row = (
+                f"{entry['epoch']:>5d} | "
+                f"{entry['step']:>6d} | "
+                f"{entry['val_auc']:>9.6f} | "
+                f"{entry['val_loss']:>9.6f} | "
+                f"{entry.get('train_recent', float('nan')):>13.6f} | "
+                f"{entry.get('gap', float('nan')):>+8.5f} | "
+                f"{entry.get('pos_prob', 0.0):>9.4f} | "
+                f"{entry.get('neg_prob', 0.0):>9.4f} | "
+                f"{entry.get('emb_mean', float('nan')):>9.4f} | "
+                f"{entry.get('emb_max', float('nan')):>9.4f} | "
+                f"{entry.get('duration_sec', 0.0):>5.0f}"
+            )
+            logging.info(row)
+        logging.info("=" * 80)
 
     def _autocast_context(self):
         return torch.autocast(
@@ -180,6 +339,129 @@ class PCVRHyFormerRankingTrainer:
             return
         self._dense_lr_step += 1
         self._apply_dense_lr_scale(self._dense_lr_scale(self._dense_lr_step))
+
+    @staticmethod
+    def _optimizer_grad_norm(optimizer: Optional[torch.optim.Optimizer]) -> float:
+        if optimizer is None:
+            return 0.0
+        total_sq = 0.0
+        for group in optimizer.param_groups:
+            for param in group['params']:
+                grad = param.grad
+                if grad is None:
+                    continue
+                if grad.is_sparse:
+                    values = grad.coalesce().values().detach().float()
+                    norm = values.norm(2).item()
+                else:
+                    norm = grad.detach().float().norm(2).item()
+                total_sq += norm * norm
+        return math.sqrt(total_sq)
+
+    @staticmethod
+    def _first_lr(optimizer: Optional[torch.optim.Optimizer]) -> float:
+        if optimizer is None or not optimizer.param_groups:
+            return 0.0
+        return float(optimizer.param_groups[0].get('lr', 0.0))
+
+    @staticmethod
+    def _summarize_predictions(
+        logits: torch.Tensor,
+        labels: torch.Tensor,
+    ) -> Dict[str, float]:
+        probs = torch.sigmoid(logits.detach().float()).cpu().numpy()
+        labels_np = labels.detach().long().cpu().numpy()
+        nan_mask = np.isnan(probs)
+        if nan_mask.any():
+            probs = probs[~nan_mask]
+            labels_np = labels_np[~nan_mask]
+        if len(probs) == 0:
+            return {
+                'n': 0.0, 'auc': 0.0, 'label_rate': 0.0,
+                'prob_mean': 0.0, 'prob_std': 0.0,
+                'prob_p01': 0.0, 'prob_p50': 0.0, 'prob_p99': 0.0,
+                'pos_prob_mean': 0.0, 'neg_prob_mean': 0.0,
+            }
+        if len(np.unique(labels_np)) < 2:
+            auc = 0.0
+        else:
+            auc = float(roc_auc_score(labels_np, probs))
+        pos_mask = labels_np == 1
+        neg_mask = labels_np == 0
+        return {
+            'n': float(len(probs)),
+            'auc': auc,
+            'label_rate': float(labels_np.mean()),
+            'prob_mean': float(probs.mean()),
+            'prob_std': float(probs.std()),
+            'prob_p01': float(np.percentile(probs, 1)),
+            'prob_p50': float(np.percentile(probs, 50)),
+            'prob_p99': float(np.percentile(probs, 99)),
+            'pos_prob_mean': float(probs[pos_mask].mean()) if pos_mask.any() else 0.0,
+            'neg_prob_mean': float(probs[neg_mask].mean()) if neg_mask.any() else 0.0,
+        }
+
+    @staticmethod
+    def _tensor_scalar(value: Any) -> Optional[float]:
+        if isinstance(value, torch.Tensor):
+            if value.numel() == 1:
+                return float(value.detach().cpu().item())
+            return float(value.detach().float().norm().cpu().item())
+        return None
+
+    def _collect_model_diagnostics(self) -> Dict[str, float]:
+        diagnostics: Dict[str, float] = {}
+        model = self.model
+        for name in [
+            'seq_time_feat_scale',
+            'seq_recency_gate_scale',
+            'final_ns_scale',
+            'target_din_scale',
+        ]:
+            if hasattr(model, name):
+                value = self._tensor_scalar(getattr(model, name))
+                if value is not None:
+                    diagnostics[name] = value
+        if hasattr(model, 'attr_hit_proj'):
+            diagnostics['attr_hit_proj_w_norm'] = float(
+                model.attr_hit_proj.weight.detach().float().norm().cpu().item())
+        if hasattr(model, 'ue_pair_fusion') and not getattr(model.ue_pair_fusion, 'is_noop', True):
+            out_proj = getattr(model.ue_pair_fusion, 'out_proj', None)
+            if out_proj is not None and hasattr(out_proj[0], 'weight'):
+                diagnostics['ue_pair_out_w_norm'] = float(
+                    out_proj[0].weight.detach().float().norm().cpu().item())
+
+        # Sparse embedding norm summary: across all nn.Embedding weights,
+        # compute per-table mean L2 norm (over rows) and identify the tables
+        # whose mean row-norm is largest. Distribution-shift overfitting
+        # shows up here as a small number of tables with huge mean norm.
+        sparse_norms: List[Tuple[str, float]] = []
+        for module_name, module in model.named_modules():
+            if isinstance(module, nn.Embedding) and module.weight.requires_grad:
+                weight = module.weight.detach().float()
+                # Mean of per-row L2 norms; ignore padding_idx=0 if present.
+                if module.padding_idx is not None and module.num_embeddings > 1:
+                    rows = torch.cat([weight[:module.padding_idx],
+                                      weight[module.padding_idx + 1:]], dim=0)
+                else:
+                    rows = weight
+                if rows.numel() == 0:
+                    continue
+                mean_norm = float(rows.norm(dim=1).mean().cpu().item())
+                sparse_norms.append((module_name, mean_norm))
+
+        if sparse_norms:
+            norms_only = [n for _, n in sparse_norms]
+            diagnostics['sparse_emb_mean_norm'] = float(np.mean(norms_only))
+            diagnostics['sparse_emb_max_norm'] = float(np.max(norms_only))
+            diagnostics['sparse_emb_min_norm'] = float(np.min(norms_only))
+            diagnostics['sparse_emb_p90_norm'] = float(np.percentile(norms_only, 90))
+            diagnostics['sparse_emb_p99_norm'] = float(np.percentile(norms_only, 99))
+            diagnostics['sparse_emb_n_tables'] = float(len(sparse_norms))
+            self._last_sparse_norm_top5 = sorted(
+                sparse_norms, key=lambda x: x[1], reverse=True
+            )[:5]
+        return diagnostics
 
     def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
         """Build a checkpoint sub-directory name such as
@@ -360,57 +642,101 @@ class PCVRHyFormerRankingTrainer:
         epoch-level validation, triggers EarlyStopping and the periodic sparse
         re-initialization strategy.
         """
-        print("Start training (PCVRHyFormer)")
+        logging.info("Start training (PCVRHyFormer)")
         self.model.train()
         total_step = 0
+        import time
 
         for epoch in range(1, self.num_epochs + 1):
-            train_pbar = tqdm(enumerate(self.train_loader), total=len(self.train_loader),
-                              dynamic_ncols=True)
             loss_sum = 0.0
+            interval_loss_sum = 0.0
+            interval_steps = 0
+            interval_logits = []
+            interval_labels = []
+            num_train_batches = len(self.train_loader)
+            epoch_start_time = time.time()
 
-            for step, batch in train_pbar:
-                loss = self._train_step(batch)
+            for step, batch in enumerate(self.train_loader, start=1):
                 total_step += 1
+                collect_grad_stats = (
+                    self.log_every_n_steps > 0
+                    and total_step % self.log_every_n_steps == 0
+                )
+                step_metrics = self._train_step(
+                    batch, global_step=total_step,
+                    collect_grad_stats=collect_grad_stats,
+                )
+                loss = float(step_metrics['loss'])
                 loss_sum += loss
+                interval_loss_sum += loss
+                interval_steps += 1
+                if self.log_every_n_steps > 0:
+                    interval_logits.append(step_metrics['logits'])
+                    interval_labels.append(step_metrics['labels'])
 
                 if self.writer:
                     self.writer.add_scalar('Loss/train', loss, total_step)
 
-                train_pbar.set_postfix({"loss": f"{loss:.4f}"})
+                if collect_grad_stats:
+                    train_stats = self._summarize_predictions(
+                        torch.cat(interval_logits, dim=0),
+                        torch.cat(interval_labels, dim=0),
+                    )
+                    avg_interval_loss = interval_loss_sum / max(interval_steps, 1)
+                    self._last_train_auc_recent = train_stats['auc']
+                    self._last_train_loss_recent = avg_interval_loss
+                    logging.info(
+                        f"Train step {total_step} (epoch {epoch}, batch {step}/{num_train_batches}) | "
+                        f"loss_recent={avg_interval_loss:.6f}, "
+                        f"auc_recent={train_stats['auc']:.6f}, "
+                        f"label_rate={train_stats['label_rate']:.4f}, "
+                        f"prob_mean={train_stats['prob_mean']:.4f}, "
+                        f"pos_prob={train_stats['pos_prob_mean']:.4f}, "
+                        f"neg_prob={train_stats['neg_prob_mean']:.4f}, "
+                        f"dense_grad_norm={step_metrics.get('dense_grad_norm', 0.0):.4f}, "
+                        f"sparse_grad_norm={step_metrics.get('sparse_grad_norm', 0.0):.4f}, "
+                        f"clip_total_norm={step_metrics.get('clip_total_norm', 0.0):.4f}, "
+                        f"dense_lr={step_metrics.get('dense_lr', 0.0):.6g}, "
+                        f"sparse_lr={step_metrics.get('sparse_lr', 0.0):.6g}"
+                    )
+                    if self.writer:
+                        self.writer.add_scalar('AUC/train_recent', train_stats['auc'], total_step)
+                        self.writer.add_scalar('Prob/train_mean_recent', train_stats['prob_mean'], total_step)
+                        self.writer.add_scalar('GradNorm/dense', step_metrics.get('dense_grad_norm', 0.0), total_step)
+                        self.writer.add_scalar('GradNorm/sparse', step_metrics.get('sparse_grad_norm', 0.0), total_step)
+                        self.writer.add_scalar('LR/dense', step_metrics.get('dense_lr', 0.0), total_step)
+                        self.writer.add_scalar('LR/sparse', step_metrics.get('sparse_lr', 0.0), total_step)
+                    interval_loss_sum = 0.0
+                    interval_steps = 0
+                    interval_logits = []
+                    interval_labels = []
 
                 # Step-level validation (only when eval_every_n_steps > 0).
                 if self.eval_every_n_steps > 0 and total_step % self.eval_every_n_steps == 0:
                     logging.info(f"Evaluating at step {total_step}")
-                    val_auc, val_logloss = self.evaluate(epoch=epoch)
-                    self.model.train()
-                    torch.cuda.empty_cache()
-
-                    logging.info(f"Step {total_step} Validation | AUC: {val_auc}, LogLoss: {val_logloss}")
-
-                    if self.writer:
-                        self.writer.add_scalar('AUC/valid', val_auc, total_step)
-                        self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
-
-                    self._handle_validation_result(total_step, val_auc, val_logloss)
+                    val_auc, val_logloss = self._evaluate_and_save(epoch, total_step)
 
                     if self.early_stopping.early_stop:
                         logging.info(f"Early stopping at step {total_step}")
+                        self._finalize_swa(total_step)
                         return
 
-            logging.info(f"Epoch {epoch}, Average Loss: {loss_sum / len(self.train_loader)}")
+            epoch_duration = time.time() - epoch_start_time
+            steps_this_epoch = total_step - self._epoch_start_step
+            self._epoch_start_step = total_step
+            throughput = steps_this_epoch / max(epoch_duration, 1e-6)
+            logging.info(
+                f"Epoch {epoch} summary | "
+                f"avg_loss={loss_sum / max(num_train_batches, 1):.6f}, "
+                f"steps={steps_this_epoch}, "
+                f"duration={epoch_duration:.0f}s, "
+                f"throughput={throughput:.1f} steps/s"
+            )
 
-            val_auc, val_logloss = self.evaluate(epoch=epoch)
-            self.model.train()
-            torch.cuda.empty_cache()
-
-            logging.info(f"Epoch {epoch} Validation | AUC: {val_auc}, LogLoss: {val_logloss}")
-
-            if self.writer:
-                self.writer.add_scalar('AUC/valid', val_auc, total_step)
-                self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
-
-            self._handle_validation_result(total_step, val_auc, val_logloss)
+            val_auc, val_logloss = self._evaluate_and_save(epoch, total_step)
+            # Backfill duration onto the just-appended row.
+            if self._epoch_history:
+                self._epoch_history[-1]['duration_sec'] = float(epoch_duration)
 
             if self.early_stopping.early_stop:
                 logging.info(f"Early stopping at epoch {epoch}")
@@ -444,12 +770,164 @@ class PCVRHyFormerRankingTrainer:
                 logging.info(f"Rebuilt Adagrad optimizer after epoch {epoch}, "
                              f"restored optimizer state for {restored} low-cardinality params")
 
+        # Reached here either by completing all epochs or by epoch-level
+        # early stop (already broken out of the loop). Run SWA finalization
+        # in both cases.
+        self._finalize_swa(total_step)
+
+        # Final summary: lets you eyeball valid-AUC trajectory, gap drift,
+        # and embedding norm growth in one shot.
+        self._log_epoch_summary_table()
+        best_score = self.early_stopping.best_score
+        best_path = self.early_stopping.checkpoint_path
+        logging.info(
+            f"Best ckpt | score={best_score}, path={best_path}"
+        )
+
+    def _evaluate_and_save(self, epoch: int, total_step: int) -> Tuple[float, float]:
+        """Run validation under the EMA snapshot (when enabled), feed the
+        result into EarlyStopping, then restore the live training weights.
+
+        Putting the swap/restore around the EarlyStopping call has a useful
+        side-effect: ``self.model.state_dict()`` captured by EarlyStopping is
+        the EMA snapshot, so the on-disk best checkpoint is automatically the
+        EMA checkpoint — no special-case save logic required.
+        """
+        if self.ema is not None:
+            self.ema.apply_shadow(self.model)
+
+        val_auc, val_logloss = self.evaluate(epoch=epoch)
+        torch.cuda.empty_cache()
+
+        tag = " [EMA]" if self.ema is not None else ""
+        logging.info(
+            f"Step {total_step} (epoch {epoch}) Validation{tag} | "
+            f"AUC: {val_auc}, LogLoss: {val_logloss}"
+        )
+        eval_stats = self._last_eval_stats
+        gap = None
+        if self._last_train_auc_recent is not None:
+            gap = self._last_train_auc_recent - val_auc
+        logging.info(
+            f"Validation detail{tag} | "
+            f"n={eval_stats.get('n', 0.0):.0f}, "
+            f"label_rate={eval_stats.get('label_rate', 0.0):.4f}, "
+            f"prob_mean={eval_stats.get('prob_mean', 0.0):.4f}, "
+            f"prob_std={eval_stats.get('prob_std', 0.0):.4f}, "
+            f"p01={eval_stats.get('prob_p01', 0.0):.4f}, "
+            f"p50={eval_stats.get('prob_p50', 0.0):.4f}, "
+            f"p99={eval_stats.get('prob_p99', 0.0):.4f}, "
+            f"pos_prob={eval_stats.get('pos_prob_mean', 0.0):.4f}, "
+            f"neg_prob={eval_stats.get('neg_prob_mean', 0.0):.4f}, "
+            f"train_auc_recent={self._last_train_auc_recent if self._last_train_auc_recent is not None else float('nan'):.6f}, "
+            f"train_valid_gap={gap if gap is not None else float('nan'):.6f}"
+        )
+        diagnostics = self._collect_model_diagnostics()
+        if diagnostics:
+            logging.info(
+                "Model diagnostics | " + ", ".join(
+                    f"{key}={value:.6g}" for key, value in sorted(diagnostics.items())
+                )
+            )
+        if self._last_sparse_norm_top5:
+            top5_str = ", ".join(
+                f"{name}={norm:.4f}"
+                for name, norm in self._last_sparse_norm_top5
+            )
+            logging.info(f"Sparse emb top-5 mean row-norm | {top5_str}")
+        n_nan = getattr(self, '_last_eval_nan_count', 0)
+        n_total = getattr(self, '_last_eval_total_count', 0)
+        if n_nan:
+            logging.warning(f"Validation NaN | {n_nan}/{n_total} predictions ({n_nan / max(n_total, 1):.4%})")
+
+        # Record this evaluation for the end-of-training summary table.
+        self._epoch_history.append({
+            'epoch': int(epoch),
+            'step': int(total_step),
+            'val_auc': float(val_auc),
+            'val_loss': float(val_logloss),
+            'train_recent': float(self._last_train_auc_recent)
+                if self._last_train_auc_recent is not None else float('nan'),
+            'gap': float(gap) if gap is not None else float('nan'),
+            'pos_prob': float(eval_stats.get('pos_prob_mean', 0.0)),
+            'neg_prob': float(eval_stats.get('neg_prob_mean', 0.0)),
+            'emb_mean': float(diagnostics.get('sparse_emb_mean_norm', float('nan'))),
+            'emb_max': float(diagnostics.get('sparse_emb_max_norm', float('nan'))),
+            'duration_sec': 0.0,  # filled in by train() loop using its own timer
+        })
+        if self.writer:
+            self.writer.add_scalar('AUC/valid', val_auc, total_step)
+            self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
+            self.writer.add_scalar('Prob/valid_mean', eval_stats.get('prob_mean', 0.0), total_step)
+            self.writer.add_scalar('Prob/valid_pos_mean', eval_stats.get('pos_prob_mean', 0.0), total_step)
+            self.writer.add_scalar('Prob/valid_neg_mean', eval_stats.get('neg_prob_mean', 0.0), total_step)
+            if gap is not None:
+                self.writer.add_scalar('AUC/train_valid_gap_recent', gap, total_step)
+            for key, value in diagnostics.items():
+                self.writer.add_scalar(f'Diagnostics/{key}', value, total_step)
+
+        self._handle_validation_result(total_step, val_auc, val_logloss)
+
+        if self.ema is not None:
+            self.ema.restore(self.model)
+        self.model.train()
+        return val_auc, val_logloss
+
+    def _finalize_swa(self, total_step: int) -> None:
+        """At end of training: if SWA accumulated at least one snapshot,
+        evaluate it once and overwrite the best checkpoint when (and only
+        when) it beats the current best score recorded by EarlyStopping.
+
+        Only the EarlyStopping in-memory state and the on-disk best ckpt
+        file are touched; sidecar files (schema.json, train_config.json)
+        are reused as-is because none of them depend on which weight
+        average produced the snapshot.
+        """
+        if self.swa is None or self.swa.n_avg <= 0:
+            return
+
+        logging.info(f"Finalizing SWA: n_avg={self.swa.n_avg}")
+        self.swa.apply_shadow(self.model)
+        try:
+            swa_auc, swa_logloss = self.evaluate(epoch=-1)
+            torch.cuda.empty_cache()
+            logging.info(
+                f"SWA validation | AUC: {swa_auc}, LogLoss: {swa_logloss} "
+                f"(current best={self.early_stopping.best_score})"
+            )
+            best = self.early_stopping.best_score
+            improved = (
+                best is None
+                or swa_auc > best + self.early_stopping.delta
+            )
+            if improved and self.early_stopping.checkpoint_path:
+                logging.info(
+                    f"SWA beats current best ({swa_auc} > {best}); "
+                    f"overwriting best checkpoint at {self.early_stopping.checkpoint_path}"
+                )
+                # Reuse EarlyStopping.save_checkpoint so log/path conventions
+                # stay consistent with the in-loop best save.
+                self.early_stopping.save_checkpoint(swa_auc, self.model)
+                self.early_stopping.best_score = swa_auc
+                self.early_stopping.best_extra_metrics = {
+                    "best_val_AUC": swa_auc,
+                    "best_val_logloss": swa_logloss,
+                    "weight_average": "swa",
+                }
+            else:
+                logging.info("SWA did not improve over best; keeping existing checkpoint.")
+        finally:
+            # SWA finalization is the very last training step; restoring is
+            # mostly for cleanliness in case the caller keeps the trainer alive.
+            self.swa.restore(self.model)
+
     def _make_model_input(self, device_batch: Dict[str, Any]) -> ModelInput:
         """Construct a ``ModelInput`` NamedTuple from a device_batch dict."""
         seq_domains = device_batch['_seq_domains']
         seq_data: Dict[str, torch.Tensor] = {}
         seq_lens: Dict[str, torch.Tensor] = {}
         seq_time_buckets: Dict[str, torch.Tensor] = {}
+        seq_time_feats: Dict[str, torch.Tensor] = {}
         for domain in seq_domains:
             seq_data[domain] = device_batch[domain]
             seq_lens[domain] = device_batch[f'{domain}_len']
@@ -458,6 +936,13 @@ class PCVRHyFormerRankingTrainer:
             seq_time_buckets[domain] = device_batch.get(
                 f'{domain}_time_bucket',
                 torch.zeros(B, L, dtype=torch.long, device=self.device))
+            seq_time_feats[domain] = device_batch.get(
+                f'{domain}_time_feats',
+                torch.zeros(B, L, 12, dtype=torch.float32, device=self.device))
+        B_cur = device_batch['user_int_feats'].shape[0]
+        attr_hit_feats = device_batch.get(
+            'attr_hit_feats',
+            torch.zeros(B_cur, 0, dtype=torch.float32, device=self.device))
         return ModelInput(
             user_int_feats=device_batch['user_int_feats'],
             item_int_feats=device_batch['item_int_feats'],
@@ -470,10 +955,75 @@ class PCVRHyFormerRankingTrainer:
             seq_data=seq_data,
             seq_lens=seq_lens,
             seq_time_buckets=seq_time_buckets,
+            seq_time_feats=seq_time_feats,
+            attr_hit_feats=attr_hit_feats,
         )
 
-    def _train_step(self, batch: Dict[str, Any]) -> float:
-        """Run a single training step and return the scalar loss value."""
+    def _compute_pointwise_loss(
+        self, logits_1d: torch.Tensor, label: torch.Tensor
+    ) -> torch.Tensor:
+        """Apply BCE or focal loss to a 1D logits tensor."""
+        if self.loss_type == 'focal':
+            return sigmoid_focal_loss(
+                logits_1d, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
+        return F.binary_cross_entropy_with_logits(logits_1d, label)
+
+    def _pairwise_ranking_loss(
+        self, logits_1d: torch.Tensor, label: torch.Tensor
+    ) -> torch.Tensor:
+        """Margin-based pairwise ranking loss: enforce ``logit_pos > logit_neg``.
+
+        Returns a 0-dim tensor; returns 0.0 when the current batch does not
+        contain both positive and negative samples (e.g. very imbalanced
+        batches). Samples are drawn without replacement from the same batch
+        and ``pairwise_ranking_num_pairs`` controls how many pairs are formed
+        (``<=0`` means use as many as available).
+        """
+        zero = logits_1d.new_zeros(())
+        with torch.no_grad():
+            pos_idx = torch.nonzero(label > 0.5, as_tuple=False).flatten()
+            neg_idx = torch.nonzero(label < 0.5, as_tuple=False).flatten()
+            if pos_idx.numel() == 0 or neg_idx.numel() == 0:
+                return zero
+            num_avail = min(pos_idx.numel(), neg_idx.numel())
+            if self.pairwise_ranking_num_pairs > 0:
+                num_pairs = min(self.pairwise_ranking_num_pairs, int(num_avail))
+            else:
+                num_pairs = int(num_avail)
+            if num_pairs <= 0:
+                return zero
+            pos_perm = pos_idx[torch.randperm(pos_idx.numel(), device=logits_1d.device)[:num_pairs]]
+            neg_perm = neg_idx[torch.randperm(neg_idx.numel(), device=logits_1d.device)[:num_pairs]]
+        diff = logits_1d[pos_perm] - logits_1d[neg_perm]
+        # Margin hinge: encourages the positive logit to exceed the negative
+        # by at least ``self.pairwise_ranking_margin``.
+        return F.relu(self.pairwise_ranking_margin - diff).mean()
+
+    def _forward_with_aux(
+        self, model_input: ModelInput
+    ) -> Tuple[torch.Tensor, list]:
+        """Return ``(final_logits, aux_logits_list)``.
+
+        Routes through ``model.forward_train`` when the underlying model
+        exposes it (so we also pick up shared-block-loop process supervision).
+        Falls back to the plain ``forward`` otherwise. ``self.use_compile``
+        always takes the plain path because ``torch.compile`` does not
+        support multiple-output graph functions transparently.
+        """
+        if self.use_compile or not self._has_forward_train:
+            logits = self.forward_model(model_input)
+            return logits, []
+        # ``model.forward_train`` is not wrapped by torch.compile, but that
+        # is fine for the non-compile path used by all current experiments.
+        return self.model.forward_train(model_input)  # type: ignore[attr-defined]
+
+    def _train_step(
+        self,
+        batch: Dict[str, Any],
+        global_step: int = 0,
+        collect_grad_stats: bool = False,
+    ) -> Dict[str, Any]:
+        """Run a single training step and return scalar + lightweight diagnostics."""
         device_batch = self._batch_to_device(batch)
         label = device_batch['label'].float()
 
@@ -483,14 +1033,23 @@ class PCVRHyFormerRankingTrainer:
 
         model_input = self._make_model_input(device_batch)
         with self._autocast_context():
-            logits = self.forward_model(model_input)  # (B, 1)
+            logits, aux_logits_list = self._forward_with_aux(model_input)  # (B, 1) + list
         logits = logits.squeeze(-1)  # (B,)
 
         loss_logits = logits.float()
-        if self.loss_type == 'focal':
-            loss = sigmoid_focal_loss(loss_logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
-        else:
-            loss = F.binary_cross_entropy_with_logits(loss_logits, label)
+        loss = self._compute_pointwise_loss(loss_logits, label)
+        if aux_logits_list and self.loop_aux_loss_weight > 0:
+            # Process-supervision: same pointwise loss applied to every
+            # intermediate loop's logits. The weight is shared across loops
+            # to keep the aux signal small compared to the main loss.
+            aux_loss_total: torch.Tensor = loss_logits.new_zeros(())
+            for aux_logits in aux_logits_list:
+                aux_1d = aux_logits.squeeze(-1).float()
+                aux_loss_total = aux_loss_total + self._compute_pointwise_loss(aux_1d, label)
+            loss = loss + self.loop_aux_loss_weight * aux_loss_total
+        if self.use_pairwise_ranking_loss and self.pairwise_ranking_weight > 0:
+            loss = loss + self.pairwise_ranking_weight * self._pairwise_ranking_loss(
+                loss_logits, label)
         if self.use_amp_scaler:
             self.grad_scaler.scale(loss).backward()
             self.grad_scaler.unscale_(self.dense_optimizer)
@@ -498,9 +1057,15 @@ class PCVRHyFormerRankingTrainer:
                 self.grad_scaler.unscale_(self.sparse_optimizer)
         else:
             loss.backward()
+        dense_grad_norm = 0.0
+        sparse_grad_norm = 0.0
+        if collect_grad_stats:
+            dense_grad_norm = self._optimizer_grad_norm(self.dense_optimizer)
+            sparse_grad_norm = self._optimizer_grad_norm(self.sparse_optimizer)
         # foreach=False: avoids a PyTorch _foreach_norm CUDA kernel bug observed
         # with certain tensor shapes in this project.
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0, foreach=False)
+        clip_total_norm = torch.nn.utils.clip_grad_norm_(
+            self.model.parameters(), max_norm=1.0, foreach=False)
 
         if self.use_amp_scaler:
             self.grad_scaler.step(self.dense_optimizer)
@@ -513,7 +1078,42 @@ class PCVRHyFormerRankingTrainer:
                 self.sparse_optimizer.step()
         self._step_dense_lr_scheduler()
 
-        return loss.item()
+        # Weight averaging updates (after optimizer step, before returning).
+        #
+        # EMA: lazily initialized on the first step at or after ema_start_step.
+        # Shadow is seeded from current (trained) weights at that moment, so
+        # neither random-init weights nor early-epoch noise contaminates it.
+        if self.use_ema and global_step >= self._ema_start_step:
+            if not self._ema_initialized:
+                self.ema = EMA(self.model, decay=self.ema_decay)
+                self._ema_initialized = True
+                logging.info(
+                    f"EMA shadow initialized at step {global_step} "
+                    f"(ema_start_step={self._ema_start_step}, "
+                    f"decay={self.ema_decay})"
+                )
+            else:
+                self.ema.update(self.model)
+
+        if (
+            self.swa is not None
+            and global_step >= self.swa_start_step
+            and (global_step - self.swa_start_step) % self.swa_freq == 0
+        ):
+            self.swa.update(self.model)
+
+        return {
+            'loss': float(loss.item()),
+            'logits': loss_logits.detach().cpu(),
+            'labels': label.detach().cpu(),
+            'dense_grad_norm': dense_grad_norm,
+            'sparse_grad_norm': sparse_grad_norm,
+            'clip_total_norm': float(clip_total_norm.detach().cpu().item()
+                                     if isinstance(clip_total_norm, torch.Tensor)
+                                     else clip_total_norm),
+            'dense_lr': self._first_lr(self.dense_optimizer),
+            'sparse_lr': self._first_lr(self.sparse_optimizer),
+        }
 
     def evaluate(self, epoch: Optional[int] = None) -> Tuple[float, float]:
         """Run validation over ``self.valid_loader`` and return ``(AUC, logloss)``.
@@ -521,18 +1121,16 @@ class PCVRHyFormerRankingTrainer:
         NaN predictions (which can arise from exploding gradients) are filtered
         out before computing both metrics.
         """
-        print("Start Evaluation (PCVRHyFormer) - validation")
+        logging.info("Start Evaluation (PCVRHyFormer) - validation")
         self.model.eval()
         if not epoch:
             epoch = -1
-
-        pbar = tqdm(enumerate(self.valid_loader), total=len(self.valid_loader))
 
         all_logits_list = []
         all_labels_list = []
 
         with torch.no_grad():
-            for step, batch in pbar:
+            for step, batch in enumerate(self.valid_loader, start=1):
                 logits, labels = self._evaluate_step(batch)
                 all_logits_list.append(logits.detach().cpu())
                 all_labels_list.append(labels.detach().cpu())
@@ -543,15 +1141,18 @@ class PCVRHyFormerRankingTrainer:
         # Binary AUC via sklearn.
         probs = torch.sigmoid(all_logits).numpy()
         labels_np = all_labels.numpy()
+        nan_mask = np.isnan(probs)
 
         # Filter NaN predictions (may appear if gradients explode).
-        nan_mask = np.isnan(probs)
-        if nan_mask.any():
-            n_nan = int(nan_mask.sum())
+        n_nan = int(nan_mask.sum())
+        if n_nan:
             logging.warning(f"[Evaluate] {n_nan}/{len(probs)} predictions are NaN, filtering them out")
             valid_mask = ~nan_mask
             probs = probs[valid_mask]
             labels_np = labels_np[valid_mask]
+        # Stash NaN count and effective sample count for downstream diagnostics.
+        self._last_eval_nan_count: int = n_nan
+        self._last_eval_total_count: int = int(len(all_logits))
 
         if len(probs) == 0 or len(np.unique(labels_np)) < 2:
             auc = 0.0
@@ -566,6 +1167,8 @@ class PCVRHyFormerRankingTrainer:
         else:
             logloss = float('inf')
 
+        self._last_eval_stats = self._summarize_predictions(valid_logits, valid_labels)
+        self._last_eval_stats['logloss'] = float(logloss)
         return auc, logloss
 
     def _evaluate_step(

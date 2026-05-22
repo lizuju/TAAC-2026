@@ -130,6 +130,30 @@ BUCKET_BOUNDARIES = np.array([
 # That is why ``train.py`` / ``infer.py`` only expose the boolean flag
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
+SEQ_TIME_FEAT_DIM = 12
+
+# EDA-confirmed candidate→sequence attribute hard-hit pairs.
+# Each entry: (item_fid, seq_domain_name, seq_sideinfo_fid)
+# Derived from the "Safer Hard-Hit Candidates" section of eda_report.md.
+_ATTR_HIT_PAIRS: List[Tuple[int, str, int]] = [
+    # Selected from the full-data EDA "Safer Hard-Hit Candidates" table
+    # by hit_lift (= hit_rate_pos / hit_rate_neg), not raw hit_rate.
+    # High hit_rate but low lift means "everyone hits" -> weak signal.
+    #
+    # Domain key format: schema.json top-level key (seq_a/seq_b/seq_c/seq_d).
+    # The EDA report shows column names like "domain_a_seq_46"; the schema
+    # domain key for that prefix is "seq_a".
+    (9,  'seq_a', 46),   # lift=1.496
+    (10, 'seq_d', 19),   # lift=1.407
+    (13, 'seq_a', 41),   # lift=1.329
+    (9,  'seq_d', 25),   # lift=1.293
+    (13, 'seq_d', 18),   # lift=1.286
+    (10, 'seq_a', 46),   # lift=1.265
+    (81, 'seq_a', 42),   # lift=1.226
+    (84, 'seq_d', 20),   # lift=1.222
+]
+# Each pair contributes 2 values: binary hit flag + log1p(hit count).
+ATTR_HIT_DIM: int = 2 * len(_ATTR_HIT_PAIRS)  # 16
 
 
 class PCVRParquetDataset(IterableDataset):
@@ -153,6 +177,8 @@ class PCVRParquetDataset(IterableDataset):
         row_group_range: Optional[Tuple[int, int]] = None,
         clip_vocab: bool = True,
         is_training: bool = True,
+        use_attr_hit_features: bool = False,
+        use_seq_time_features_12: bool = False,
     ) -> None:
         """
         Args:
@@ -188,6 +214,7 @@ class PCVRParquetDataset(IterableDataset):
         self.buffer_batches = buffer_batches
         self.clip_vocab = clip_vocab
         self.is_training = is_training
+        self.use_seq_time_features_12 = use_seq_time_features_12
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -223,12 +250,16 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_user_dense_missing = np.zeros((B, len(self._user_dense_cols)), dtype=np.float32)
         self._buf_seq = {}
         self._buf_seq_tb = {}
+        self._buf_seq_time_feats = {}
         self._buf_seq_lens = {}
         for domain in self.seq_domains:
             max_len = self._seq_maxlen[domain]
             n_feats = len(self.sideinfo_fids[domain])
             self._buf_seq[domain] = np.zeros((B, n_feats, max_len), dtype=np.int64)
             self._buf_seq_tb[domain] = np.zeros((B, max_len), dtype=np.int64)
+            if self.use_seq_time_features_12:
+                self._buf_seq_time_feats[domain] = np.zeros(
+                    (B, max_len, SEQ_TIME_FEAT_DIM), dtype=np.float32)
             self._buf_seq_lens[domain] = np.zeros(B, dtype=np.int64)
 
         # ---- Pre-compute (col_idx, offset, vocab_size) plans for int columns ----
@@ -266,6 +297,23 @@ class PCVRParquetDataset(IterableDataset):
                 side_plan.append((ci, slot, vs))
             ts_ci = self._col_idx.get(f'{prefix}_{ts_fid}') if ts_fid is not None else None
             self._seq_plan[domain] = (side_plan, ts_ci)
+
+        # ---- Attribute hard-hit feature plan ----
+        self.use_attr_hit_features = use_attr_hit_features
+        # List of (item_offset, domain, seq_slot) or None when pair not found in schema.
+        self._attr_hit_plan: List[Optional[Tuple[int, str, int]]] = []
+        if use_attr_hit_features:
+            for item_fid, domain, seq_fid in _ATTR_HIT_PAIRS:
+                entry = None
+                if item_fid in self.item_int_schema._fid_to_entry:
+                    item_offset, _ = self.item_int_schema.get_offset_length(item_fid)
+                    si_fids = self.sideinfo_fids.get(domain, [])
+                    if seq_fid in si_fids:
+                        entry = (item_offset, domain, si_fids.index(seq_fid))
+                self._attr_hit_plan.append(entry)
+            resolved = sum(1 for x in self._attr_hit_plan if x is not None)
+            logging.info(f"attr_hit_features: {resolved}/{len(_ATTR_HIT_PAIRS)} pairs resolved")
+            self._buf_attr_hit = np.zeros((B, ATTR_HIT_DIM), dtype=np.float32)
 
         logging.info(
             f"PCVRParquetDataset: {self.num_rows} rows from "
@@ -678,6 +726,10 @@ class PCVRParquetDataset(IterableDataset):
             # Time bucketing.
             time_bucket = self._buf_seq_tb[domain][:B]
             time_bucket[:] = 0
+            time_feats = None
+            if self.use_seq_time_features_12:
+                time_feats = self._buf_seq_time_feats[domain][:B]
+                time_feats[:] = 0.0
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
                 ts_offs = ts_col.offsets.to_numpy()
@@ -712,7 +764,54 @@ class PCVRParquetDataset(IterableDataset):
                 buckets[ts_padded == 0] = 0
                 time_bucket[:] = buckets
 
+                if time_feats is not None:
+                    valid = (ts_padded > 0).astype(np.float32)
+                    delta = time_diff.astype(np.float32)
+                    seq_ts = ts_padded.astype(np.float32)
+                    day_phase = np.remainder(seq_ts, 86400.0) / 86400.0
+                    week_phase = np.remainder(seq_ts, 604800.0) / 604800.0
+                    two_pi = np.float32(2.0 * np.pi)
+
+                    time_feats[:, :, 0] = np.log1p(delta) / np.log1p(np.float32(31536000.0))
+                    time_feats[:, :, 1] = np.clip(delta / 3600.0, 0.0, 168.0) / 168.0
+                    time_feats[:, :, 2] = np.clip(delta / 86400.0, 0.0, 365.0) / 365.0
+                    time_feats[:, :, 3] = np.exp(-delta / 3600.0)
+                    time_feats[:, :, 4] = np.exp(-delta / 21600.0)
+                    time_feats[:, :, 5] = np.exp(-delta / 86400.0)
+                    time_feats[:, :, 6] = np.exp(-delta / 604800.0)
+                    time_feats[:, :, 7] = np.sin(two_pi * day_phase)
+                    time_feats[:, :, 8] = np.cos(two_pi * day_phase)
+                    time_feats[:, :, 9] = np.sin(two_pi * week_phase)
+                    time_feats[:, :, 10] = np.cos(two_pi * week_phase)
+                    time_feats[:, :, :11] *= valid[:, :, None]
+                    time_feats[:, :, 11] = valid
+
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
+            if time_feats is not None:
+                result[f'{domain}_time_feats'] = torch.from_numpy(time_feats.copy())
+
+        # ---- Attribute hard-hit features ----
+        # For each EDA-confirmed (item_fid, seq_domain, seq_fid) pair, compute:
+        #   col 2k   : binary hit flag (1 if candidate value appears in history)
+        #   col 2k+1 : log1p(hit count)
+        if self.use_attr_hit_features:
+            attr_hit = self._buf_attr_hit[:B]
+            attr_hit[:] = 0.0
+            for k, plan_entry in enumerate(self._attr_hit_plan):
+                if plan_entry is None:
+                    continue
+                item_offset, domain, seq_slot = plan_entry
+                cand_vals = item_int[:, item_offset]        # (B,)
+                seq_vals = self._buf_seq[domain][:B, seq_slot, :]  # (B, L)
+                # Broadcast: mark positions where seq value equals candidate value.
+                # Exclude padding (value == 0).
+                matches = (seq_vals == cand_vals[:, None]) & (cand_vals[:, None] != 0)
+                hit_counts = matches.sum(axis=1).astype(np.float32)  # (B,)
+                attr_hit[:, 2 * k] = (hit_counts > 0).astype(np.float32)
+                attr_hit[:, 2 * k + 1] = np.log1p(hit_counts)
+            result['attr_hit_feats'] = torch.from_numpy(attr_hit.copy())
+        else:
+            result['attr_hit_feats'] = torch.zeros(B, 0, dtype=torch.float32)
 
         return result
 
@@ -729,6 +828,8 @@ def get_pcvr_data(
     seed: int = 42,
     clip_vocab: bool = True,
     seq_max_lens: Optional[Dict[str, int]] = None,
+    use_attr_hit_features: bool = False,
+    use_seq_time_features_12: bool = False,
     **kwargs: Any,
 ) -> Tuple[DataLoader, DataLoader, PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
@@ -777,6 +878,8 @@ def get_pcvr_data(
         buffer_batches=buffer_batches,
         row_group_range=(0, n_train_rgs),
         clip_vocab=clip_vocab,
+        use_attr_hit_features=use_attr_hit_features,
+        use_seq_time_features_12=use_seq_time_features_12,
     )
 
     use_cuda = torch.cuda.is_available()
@@ -799,6 +902,8 @@ def get_pcvr_data(
         buffer_batches=0,
         row_group_range=(n_train_rgs, total_rgs),
         clip_vocab=clip_vocab,
+        use_attr_hit_features=use_attr_hit_features,
+        use_seq_time_features_12=use_seq_time_features_12,
     )
     valid_loader = DataLoader(
         valid_dataset, batch_size=None,

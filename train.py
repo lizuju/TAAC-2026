@@ -86,6 +86,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
                         help='Run validation every N steps '
                              '(0 = only at the end of each epoch)')
+    parser.add_argument('--log_every_n_steps', type=int, default=200,
+                        help='Log training diagnostics every N steps '
+                             '(0 disables step-level training diagnostics)')
     parser.add_argument('--seq_max_lens', type=str,
                         default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
@@ -154,6 +157,9 @@ def parse_args() -> argparse.Namespace:
                         help='Add explicit missing-value indicator projections to existing tokens')
     parser.add_argument('--use_seq_recency_gate', action='store_true', default=False,
                         help='Add a zero-init residual gate from sequence time buckets to sequence tokens')
+    parser.add_argument('--use_seq_time_features_12', action='store_true', default=False,
+                        help='Add 12 continuous per-position sequence time features '
+                             'as a zero-init residual to sequence tokens')
     parser.add_argument('--use_seq_position_embedding', action='store_true', default=False,
                         help='Add learnable sequence position embeddings to sequence tokens')
     parser.add_argument('--use_seq_position_gate', action='store_true', default=False,
@@ -173,6 +179,72 @@ def parse_args() -> argparse.Namespace:
                         help='Add zero-init residual from final NS tokens to final representation')
     parser.add_argument('--use_target_din_branch', action='store_true', default=False,
                         help='Add zero-init DIN-style item-targeted sequence pooling branch')
+    parser.add_argument('--use_raw_seq_din', action='store_true', default=False,
+                        help='When combined with --use_target_din_branch, the DIN branch attends '
+                             'to pre-encoder sequence embeddings (raw token_emb) instead of '
+                             'curr_seqs. No effect if --use_target_din_branch is off.')
+    parser.add_argument('--ns_fid_order_mode', type=str, default='default',
+                        choices=['default', 'random', 'semantic'],
+                        help='RankMixerNSTokenizer fid emission order: '
+                             "default = walk groups in given order; "
+                             "random = deterministic random permutation (seeded); "
+                             "semantic = sort by fid index for intra-chunk locality")
+    parser.add_argument('--ns_fid_order_seed', type=int, default=42,
+                        help='Seed for --ns_fid_order_mode random (ignored otherwise)')
+    parser.add_argument('--use_shared_block_loop', action='store_true', default=False,
+                        help='Shared-block loop (LoopCTR style): reuse ONE MultiSeqHyFormerBlock '
+                             'for --loop_num_loops rounds. num_hyformer_blocks is ignored when '
+                             'this is on.')
+    parser.add_argument('--loop_num_loops', type=int, default=2,
+                        help='Number of loop rounds when --use_shared_block_loop is on')
+    parser.add_argument('--loop_aux_loss_weight', type=float, default=0.3,
+                        help='Weight applied to every per-loop intermediate logit loss '
+                             '(process supervision). 0 disables the auxiliary loss.')
+    parser.add_argument('--use_attr_hit_features', action='store_true', default=False,
+                        help='A2: EDA-confirmed attribute hard-hit features: '
+                             'for each of 6 (item_fid, seq_domain, seq_fid) pairs '
+                             'compute (hit_flag, log1p_hit_count)) and add as a '
+                             'zero-init residual to the user_dense token.')
+    parser.add_argument('--use_ue_pair_fusion', action='store_true', default=False,
+                        help='Explicitly fuse paired user_int_feats_{62-66,89-91} '
+                             'with user_dense_feats_{62-66,89-91} via per-pair gate. '
+                             'Paired int columns are zeroed in RankMixer and paired '
+                             'dense columns are zeroed in the dense projector so the '
+                             'signal is not double-counted. Zero-init residual on '
+                             'user_dense_tok keeps the baseline intact when off.')
+    parser.add_argument('--use_pairwise_ranking_loss', action='store_true', default=False,
+                        help='Add an in-batch pairwise hinge ranking auxiliary loss')
+    parser.add_argument('--pairwise_ranking_weight', type=float, default=0.1,
+                        help='Weight on the pairwise ranking auxiliary loss')
+    parser.add_argument('--pairwise_ranking_margin', type=float, default=1.0,
+                        help='Hinge margin used by the pairwise ranking auxiliary loss')
+    parser.add_argument('--pairwise_ranking_num_pairs', type=int, default=0,
+                        help='Number of pos/neg pairs per batch (0 = use all available pairs)')
+
+    # S3: weight averaging. Both EMA and SWA emit a single output checkpoint,
+    # so each is competition-compliant on its own and may also be combined.
+    parser.add_argument('--use_ema', action='store_true', default=False,
+                        help='Maintain an exponential moving average of model '
+                             'parameters; valid runs against EMA weights and the '
+                             'on-disk best checkpoint is the EMA snapshot.')
+    parser.add_argument('--ema_decay', type=float, default=0.999,
+                        help='EMA decay (typical: 0.999 / 0.9999). Higher = slower '
+                             'adaptation, smoother trajectory.')
+    parser.add_argument('--ema_start_step', type=int, default=0,
+                        help='Step index from which EMA accumulation begins (default 0 '
+                             '= first step). Set to skip noisy early-training phases, '
+                             'e.g. --ema_start_step 7000 skips roughly the first 2 epochs '
+                             'when each epoch is ~3624 steps.')
+    parser.add_argument('--use_swa', action='store_true', default=False,
+                        help='Accumulate a simple weight average. At training end '
+                             'the SWA snapshot is evaluated once and overwrites '
+                             'the best checkpoint when it scores strictly higher.')
+    parser.add_argument('--swa_start_step', type=int, default=0,
+                        help='Step index from which SWA accumulation begins. '
+                             'Set above 0 to skip noisy early-training weights.')
+    parser.add_argument('--swa_freq', type=int, default=100,
+                        help='Accumulate one SWA snapshot every N steps after '
+                             'swa_start_step.')
 
     # Runtime performance controls.
     parser.add_argument('--use_amp', action='store_true', default=False,
@@ -301,6 +373,8 @@ def main() -> None:
         buffer_batches=args.buffer_batches,
         seed=args.seed,
         seq_max_lens=seq_max_lens,
+        use_attr_hit_features=args.use_attr_hit_features,
+        use_seq_time_features_12=args.use_seq_time_features_12,
     )
 
     # ---- NS groups ----
@@ -359,6 +433,7 @@ def main() -> None:
         "use_dense_stat_log1p": args.use_dense_stat_log1p,
         "use_missing_indicators": args.use_missing_indicators,
         "use_seq_recency_gate": args.use_seq_recency_gate,
+        "use_seq_time_features_12": args.use_seq_time_features_12,
         "use_seq_position_embedding": args.use_seq_position_embedding,
         "use_seq_position_gate": args.use_seq_position_gate,
         "use_seq_content_time_pos_gate": args.use_seq_content_time_pos_gate,
@@ -368,9 +443,17 @@ def main() -> None:
         "use_rankmixer_token_gate": args.use_rankmixer_token_gate,
         "use_final_ns_residual": args.use_final_ns_residual,
         "use_target_din_branch": args.use_target_din_branch,
+        "use_raw_seq_din": args.use_raw_seq_din,
+        "ns_fid_order_mode": args.ns_fid_order_mode,
+        "ns_fid_order_seed": args.ns_fid_order_seed,
+        "use_shared_block_loop": args.use_shared_block_loop,
+        "loop_num_loops": args.loop_num_loops,
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
+        "use_attr_hit_features": args.use_attr_hit_features,
+        "use_ue_pair_fusion": args.use_ue_pair_fusion,
+        "user_int_schema_entries": list(pcvr_dataset.user_int_schema.entries),
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)
@@ -421,11 +504,23 @@ def main() -> None:
         schema_path=schema_path,
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
+        log_every_n_steps=args.log_every_n_steps,
         train_config=vars(args),
         use_amp=args.use_amp,
         amp_dtype=args.amp_dtype,
         use_compile=args.use_compile,
         compile_mode=args.compile_mode,
+        use_pairwise_ranking_loss=args.use_pairwise_ranking_loss,
+        pairwise_ranking_weight=args.pairwise_ranking_weight,
+        pairwise_ranking_margin=args.pairwise_ranking_margin,
+        pairwise_ranking_num_pairs=args.pairwise_ranking_num_pairs,
+        loop_aux_loss_weight=args.loop_aux_loss_weight,
+        use_ema=args.use_ema,
+        ema_decay=args.ema_decay,
+        ema_start_step=args.ema_start_step,
+        use_swa=args.use_swa,
+        swa_start_step=args.swa_start_step,
+        swa_freq=args.swa_freq,
     )
 
     trainer.train()

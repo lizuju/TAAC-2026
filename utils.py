@@ -96,6 +96,118 @@ def create_logger(filepath: str) -> logging.Logger:
     return logger
 
 
+class WeightAverager:
+    """Maintain a shadow copy of a model's trainable parameters and let the
+    caller swap it in/out of the live model at will.
+
+    Two update strategies are exposed via subclasses:
+
+    - :class:`EMA`: exponential moving average, updated every step.
+        ``shadow = decay * shadow + (1 - decay) * model``.
+    - :class:`SWA`: simple equal-weight average, accumulated every N steps.
+        ``shadow = (shadow * n + model) / (n + 1)``.
+
+    Only floating-point trainable parameters are tracked; integer Embeddings
+    used as lookup tables receive their own shadow as well (the int->float
+    distinction is irrelevant for averaging, but skipping Embedding tables
+    would mean the shadow weights are inconsistent with the live model and
+    cannot be swapped in cleanly). Buffers (e.g. LayerNorm has none) are
+    left untouched.
+    """
+
+    def __init__(self, model: nn.Module) -> None:
+        # name -> shadow tensor (lives on the same device as the original)
+        self._shadow: Dict[str, torch.Tensor] = {}
+        # name -> backup tensor when swap is active, otherwise empty
+        self._backup: Dict[str, torch.Tensor] = {}
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                self._shadow[name] = param.detach().clone().float()
+
+    @torch.no_grad()
+    def apply_shadow(self, model: nn.Module) -> None:
+        """Copy shadow params into ``model``, backing up live params first.
+
+        Idempotent — calling twice without a paired :meth:`restore` is a
+        bug (the second call would overwrite the backup with shadow data
+        and you can never get the original weights back). We assert on
+        the backup not being populated to surface this fast.
+        """
+        assert not self._backup, "apply_shadow called twice without restore"
+        for name, param in model.named_parameters():
+            if name in self._shadow:
+                self._backup[name] = param.detach().clone()
+                param.data.copy_(self._shadow[name].to(param.dtype))
+
+    @torch.no_grad()
+    def restore(self, model: nn.Module) -> None:
+        """Restore the live params backed up by the most recent
+        :meth:`apply_shadow`. No-op when no backup is active.
+        """
+        if not self._backup:
+            return
+        for name, param in model.named_parameters():
+            if name in self._backup:
+                param.data.copy_(self._backup[name])
+        self._backup.clear()
+
+
+class EMA(WeightAverager):
+    """Exponential moving average of model parameters.
+
+    Typical decay values are ``0.999`` (fast adaptation, ~1k step half-life)
+    or ``0.9999`` (slow adaptation, ~10k step half-life). For training runs
+    with O(40k) steps and patience=5 on AUC, ``0.999`` is a safe default.
+    """
+
+    def __init__(self, model: nn.Module, decay: float = 0.999) -> None:
+        super().__init__(model)
+        self.decay = float(decay)
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        """One EMA step. Call after every optimizer step on the live model."""
+        d = self.decay
+        for name, param in model.named_parameters():
+            if name in self._shadow:
+                # shadow = d * shadow + (1 - d) * param
+                self._shadow[name].mul_(d).add_(param.detach().float(), alpha=1.0 - d)
+
+
+class SWA(WeightAverager):
+    """Equal-weight (simple) running average of model parameters.
+
+    Differs from EMA in two ways:
+
+    1. Update is sparse: typically called once per ``swa_freq`` steps after
+       a ``swa_start_step`` threshold; this lets the model first reach a
+       reasonable region of weight space before averaging starts.
+    2. Each accumulation contributes equally — averaging happens online via
+       the standard incremental-mean formula so peak memory remains 2x model.
+    """
+
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__(model)
+        # ``n_avg = 0`` means the shadow still holds the initial-clone snapshot.
+        # The first :meth:`update` overwrites it with the current model state
+        # and sets ``n_avg = 1``.
+        self.n_avg: int = 0
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        """Accumulate one snapshot into the running average."""
+        n = self.n_avg
+        for name, param in model.named_parameters():
+            if name in self._shadow:
+                p = param.detach().float()
+                if n == 0:
+                    self._shadow[name].copy_(p)
+                else:
+                    # shadow = (shadow * n + p) / (n + 1)
+                    self._shadow[name].mul_(n / (n + 1.0)).add_(p, alpha=1.0 / (n + 1.0))
+        self.n_avg += 1
+
+
 class EarlyStopping:
     """Early-stop training when the validation metric plateaus.
 
