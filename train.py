@@ -162,6 +162,8 @@ def parse_args() -> argparse.Namespace:
                         help='Add explicit missing-value indicator projections to existing tokens')
     parser.add_argument('--use_din_lite', action='store_true', default=False,
                         help='Add item-target-aware DIN-lite pooling over sequence tokens')
+    parser.add_argument('--use_target_query_pool', action='store_true', default=False,
+                        help='Use item-target-aware sequence pooling inside query generation')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -346,6 +348,7 @@ def main() -> None:
         "use_dense_stat_log1p": args.use_dense_stat_log1p,
         "use_missing_indicators": args.use_missing_indicators,
         "use_din_lite": args.use_din_lite,
+        "use_target_query_pool": args.use_target_query_pool,
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,

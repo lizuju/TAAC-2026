@@ -431,17 +431,27 @@ class MultiSeqQueryGenerator(nn.Module):
         num_ns: int,
         num_queries: int,
         num_sequences: int,
-        hidden_mult: int = 4
+        hidden_mult: int = 4,
+        use_target_query_pool: bool = False,
     ) -> None:
         super().__init__()
         self.num_queries = num_queries
         self.num_sequences = num_sequences
         self.d_model = d_model
+        self.use_target_query_pool = use_target_query_pool
 
         global_info_dim = (num_ns + 1) * d_model
 
         # LayerNorm on global_info to prevent gradient explosion from large-dim concat
         self.global_info_norm = nn.LayerNorm(global_info_dim)
+        if use_target_query_pool:
+            self.target_norm = nn.LayerNorm(d_model)
+            self.target_score_mlp = nn.Sequential(
+                nn.Linear(d_model * 4, d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, 1),
+            )
+            self.target_pool_scale = nn.Parameter(torch.tensor(0.0))
 
         # Each sequence has N independent FFNs
         self.query_ffns_per_seq = nn.ModuleList([
@@ -460,6 +470,7 @@ class MultiSeqQueryGenerator(nn.Module):
     def forward(
         self,
         ns_tokens: torch.Tensor,
+        item_ns_tokens: torch.Tensor,
         seq_tokens_list: list,
         seq_padding_masks: list
     ) -> list:
@@ -476,6 +487,9 @@ class MultiSeqQueryGenerator(nn.Module):
         """
         B = ns_tokens.shape[0]
         ns_flat = ns_tokens.view(B, -1)  # (B, M*D)
+        target = None
+        if self.use_target_query_pool:
+            target = self.target_norm(item_ns_tokens.mean(dim=1))
 
         q_tokens_list = []
         for i in range(self.num_sequences):
@@ -485,6 +499,20 @@ class MultiSeqQueryGenerator(nn.Module):
             seq_sum = (seq_tokens_list[i] * valid_mask_expanded).sum(dim=1)  # (B, D)
             seq_count = valid_mask_expanded.sum(dim=1).clamp(min=1)  # (B, 1)
             seq_pooled = seq_sum / seq_count  # (B, D)
+            if target is not None:
+                target_seq = target.unsqueeze(1).expand(-1, seq_tokens_list[i].shape[1], -1)
+                score_input = torch.cat([
+                    seq_tokens_list[i],
+                    target_seq,
+                    seq_tokens_list[i] * target_seq,
+                    seq_tokens_list[i] - target_seq,
+                ], dim=-1)
+                scores = self.target_score_mlp(score_input).squeeze(-1)
+                scores = scores.masked_fill(~valid_mask, -1e9)
+                weights = torch.softmax(scores, dim=1) * valid_mask.to(dtype=scores.dtype)
+                weights = weights / weights.sum(dim=1, keepdim=True).clamp(min=1e-6)
+                target_pooled = (seq_tokens_list[i] * weights.unsqueeze(-1)).sum(dim=1)
+                seq_pooled = seq_pooled + self.target_pool_scale * (target_pooled - seq_pooled)
 
             # GlobalInfo_i = Concat(NS_flat, seq_pooled_i)
             global_info = torch.cat([ns_flat, seq_pooled], dim=-1)  # (B, (M+1)*D)
@@ -1339,6 +1367,7 @@ class PCVRHyFormer(nn.Module):
         use_dense_stat_log1p: bool = False,
         use_missing_indicators: bool = False,
         use_din_lite: bool = False,
+        use_target_query_pool: bool = False,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1368,6 +1397,7 @@ class PCVRHyFormer(nn.Module):
         self.use_dense_stat_log1p = use_dense_stat_log1p
         self.use_missing_indicators = use_missing_indicators
         self.use_din_lite = use_din_lite
+        self.use_target_query_pool = use_target_query_pool
         self.ns_tokenizer_type = ns_tokenizer_type
         self.dense_stat_log1p_slices = [
             (offset, length)
@@ -1550,6 +1580,7 @@ class PCVRHyFormer(nn.Module):
             num_queries=num_queries,
             num_sequences=self.num_sequences,
             hidden_mult=hidden_mult,
+            use_target_query_pool=use_target_query_pool,
         )
 
         # MultiSeqHyFormerBlock stack
@@ -1948,7 +1979,7 @@ class PCVRHyFormer(nn.Module):
             seq_masks_list.append(mask)
 
         # 3. Generate independent Q tokens per sequence via MultiSeqQueryGenerator
-        q_tokens_list = self.query_generator(ns_tokens, seq_tokens_list, seq_masks_list)
+        q_tokens_list = self.query_generator(ns_tokens, item_ns, seq_tokens_list, seq_masks_list)
 
         # 4. Dropout + MultiSeqHyFormerBlock stack + output projection
         output = self._run_multi_seq_blocks(
@@ -2002,7 +2033,7 @@ class PCVRHyFormer(nn.Module):
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
 
-        q_tokens_list = self.query_generator(ns_tokens, seq_tokens_list, seq_masks_list)
+        q_tokens_list = self.query_generator(ns_tokens, item_ns, seq_tokens_list, seq_masks_list)
 
         output = self._run_multi_seq_blocks(
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
