@@ -23,6 +23,8 @@ from dataset import FeatureSchema, get_pcvr_data, NUM_TIME_BUCKETS
 from model import PCVRHyFormer
 from trainer import PCVRHyFormerRankingTrainer
 
+USER_SPARSE_DENSE_PAIR_FIDS = [62, 63, 64, 65, 66]
+
 
 def build_feature_specs(
     schema: FeatureSchema,
@@ -35,6 +37,25 @@ def build_feature_specs(
     for fid, offset, length in schema.entries:
         vs = max(per_position_vocab_sizes[offset:offset + length])
         specs.append((vs, offset, length))
+    return specs
+
+
+def build_user_sparse_dense_pair_specs(
+    user_int_schema: FeatureSchema,
+    user_dense_schema: FeatureSchema,
+    user_int_vocab_sizes: List[int],
+) -> List[Tuple[int, int, int, int, int]]:
+    specs: List[Tuple[int, int, int, int, int]] = []
+    for fid in USER_SPARSE_DENSE_PAIR_FIDS:
+        int_offset, int_length = user_int_schema.get_offset_length(fid)
+        dense_offset, dense_length = user_dense_schema.get_offset_length(fid)
+        if int_length != dense_length:
+            raise ValueError(
+                f"Paired user fid {fid} has mismatched lengths: "
+                f"user_int={int_length}, user_dense={dense_length}"
+            )
+        vocab_size = max(user_int_vocab_sizes[int_offset:int_offset + int_length])
+        specs.append((fid, vocab_size, int_offset, dense_offset, int_length))
     return specs
 
 
@@ -86,9 +107,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
                         help='Run validation every N steps '
                              '(0 = only at the end of each epoch)')
-    parser.add_argument('--infer_checkpoint_ensemble', type=int, default=1,
-                        choices=[1, 2],
-                        help='Use up to N best checkpoint snapshots during inference')
     parser.add_argument('--seq_max_lens', type=str,
                         default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
@@ -157,6 +175,8 @@ def parse_args() -> argparse.Namespace:
                         help='Add per-domain sequence length features to the final representation')
     parser.add_argument('--use_dense_group_projector', action='store_true', default=False,
                         help='Project semantic user dense groups before merging to one dense token')
+    parser.add_argument('--use_user_sparse_dense_pair_residual', action='store_true', default=False,
+                        help='Add zero-initialized residual from paired user sparse/dense fids 62-66')
     parser.add_argument('--use_user_dense_wide_logit', action='store_true', default=False,
                         help='Add a zero-initialized shallow logit branch from the user dense token')
     parser.add_argument('--use_dense_stat_log1p', action='store_true', default=False,
@@ -347,6 +367,12 @@ def main() -> None:
         "use_global_day_bucket": args.use_global_day_bucket,
         "use_global_seq_len_features": args.use_global_seq_len_features,
         "use_dense_group_projector": args.use_dense_group_projector,
+        "use_user_sparse_dense_pair_residual": args.use_user_sparse_dense_pair_residual,
+        "user_sparse_dense_pair_specs": build_user_sparse_dense_pair_specs(
+            pcvr_dataset.user_int_schema,
+            pcvr_dataset.user_dense_schema,
+            pcvr_dataset.user_int_vocab_sizes,
+        ) if args.use_user_sparse_dense_pair_residual else None,
         "use_user_dense_wide_logit": args.use_user_dense_wide_logit,
         "use_dense_stat_log1p": args.use_dense_stat_log1p,
         "use_missing_indicators": args.use_missing_indicators,
@@ -405,7 +431,6 @@ def main() -> None:
         schema_path=schema_path,
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
-        infer_checkpoint_ensemble=args.infer_checkpoint_ensemble,
         train_config=vars(args),
     )
 

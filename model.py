@@ -1278,6 +1278,47 @@ class DenseGroupProjector(nn.Module):
         return (stacked * weights).sum(dim=1)
 
 
+class UserSparseDensePairResidual(nn.Module):
+    def __init__(
+        self,
+        pair_specs: List[Tuple[int, int, int, int, int]],
+        emb_dim: int,
+        d_model: int,
+    ) -> None:
+        super().__init__()
+        self.pair_specs = pair_specs
+        self.embs = nn.ModuleList([
+            nn.Embedding(int(vocab_size) + 1, emb_dim, padding_idx=0)
+            for _, vocab_size, _, _, _ in pair_specs
+        ])
+        self.proj = nn.Sequential(
+            nn.Linear(len(pair_specs) * emb_dim, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        nn.init.zeros_(self.proj[-1].weight)
+        nn.init.zeros_(self.proj[-1].bias)
+
+    def forward(
+        self,
+        user_int_feats: torch.Tensor,
+        user_dense_feats: torch.Tensor,
+    ) -> torch.Tensor:
+        pooled = []
+        for emb, (_, _, int_offset, dense_offset, length) in zip(self.embs, self.pair_specs):
+            ids = user_int_feats[:, int_offset:int_offset + length].long()
+            values = user_dense_feats[:, dense_offset:dense_offset + length]
+            weights = torch.log1p(values.abs()) * values.sign()
+            mask = (ids != 0).to(values.dtype)
+
+            emb_all = emb(ids)
+            weighted = emb_all * weights.unsqueeze(-1) * mask.unsqueeze(-1)
+            count = mask.sum(dim=1, keepdim=True).clamp(min=1.0)
+            pooled.append(weighted.sum(dim=1) / count)
+
+        return self.proj(torch.cat(pooled, dim=-1))
+
+
 class DINLiteTargetAttention(nn.Module):
     def __init__(self, d_model: int, num_sequences: int) -> None:
         super().__init__()
@@ -1363,6 +1404,8 @@ class PCVRHyFormer(nn.Module):
         use_global_day_bucket: bool = False,
         use_global_seq_len_features: bool = False,
         use_dense_group_projector: bool = False,
+        use_user_sparse_dense_pair_residual: bool = False,
+        user_sparse_dense_pair_specs: Optional[List[Tuple[int, int, int, int, int]]] = None,
         use_user_dense_wide_logit: bool = False,
         use_dense_stat_log1p: bool = False,
         use_missing_indicators: bool = False,
@@ -1393,6 +1436,7 @@ class PCVRHyFormer(nn.Module):
         self.use_global_day_bucket = use_global_day_bucket
         self.use_global_seq_len_features = use_global_seq_len_features
         self.use_dense_group_projector = use_dense_group_projector
+        self.use_user_sparse_dense_pair_residual = use_user_sparse_dense_pair_residual
         self.use_user_dense_wide_logit = use_user_dense_wide_logit
         self.use_dense_stat_log1p = use_dense_stat_log1p
         self.use_missing_indicators = use_missing_indicators
@@ -1460,6 +1504,7 @@ class PCVRHyFormer(nn.Module):
 
         # User dense feature projection (if available)
         self.has_user_dense = user_dense_dim > 0
+        self.user_sparse_dense_pair_residual = None
         if self.has_user_dense:
             if use_dense_group_projector:
                 self.user_dense_proj = DenseGroupProjector(
@@ -1471,6 +1516,12 @@ class PCVRHyFormer(nn.Module):
                 self.user_dense_proj = nn.Sequential(
                     nn.Linear(user_dense_dim, d_model),
                     nn.LayerNorm(d_model),
+                )
+            if use_user_sparse_dense_pair_residual and user_sparse_dense_pair_specs:
+                self.user_sparse_dense_pair_residual = UserSparseDensePairResidual(
+                    user_sparse_dense_pair_specs,
+                    emb_dim,
+                    d_model,
                 )
 
         if use_missing_indicators:
@@ -1685,6 +1736,11 @@ class PCVRHyFormer(nn.Module):
                 nn.init.xavier_normal_(emb.weight.data)
                 emb.weight.data[0, :] = 0
 
+        if self.user_sparse_dense_pair_residual is not None:
+            for emb in self.user_sparse_dense_pair_residual.embs:
+                nn.init.xavier_normal_(emb.weight.data)
+                emb.weight.data[0, :] = 0
+
         if self.num_time_buckets > 0:
             nn.init.xavier_normal_(self.time_embedding.weight.data)
             self.time_embedding.weight.data[0, :] = 0
@@ -1736,6 +1792,19 @@ class PCVRHyFormer(nn.Module):
                 if real_idx == -1:
                     continue
                 emb = tokenizer.embs[real_idx]
+                if int(vs) > cardinality_threshold:
+                    nn.init.xavier_normal_(emb.weight.data)
+                    emb.weight.data[0, :] = 0
+                    reinit_ptrs.add(emb.weight.data_ptr())
+                    reinit_count += 1
+                else:
+                    skip_count += 1
+
+        if self.user_sparse_dense_pair_residual is not None:
+            for emb, (_, vs, _, _, _) in zip(
+                self.user_sparse_dense_pair_residual.embs,
+                self.user_sparse_dense_pair_residual.pair_specs,
+            ):
                 if int(vs) > cardinality_threshold:
                     nn.init.xavier_normal_(emb.weight.data)
                     emb.weight.data[0, :] = 0
@@ -1941,6 +2010,19 @@ class PCVRHyFormer(nn.Module):
             transformed[:, offset:offset + length] = torch.log1p(torch.clamp(values, min=0.0))
         return transformed
 
+    def _add_user_sparse_dense_pair_residual(
+        self,
+        inputs: ModelInput,
+        user_dense_tok: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        if self.user_sparse_dense_pair_residual is None or user_dense_tok is None:
+            return user_dense_tok
+        residual = self.user_sparse_dense_pair_residual(
+            inputs.user_int_feats,
+            inputs.user_dense_feats,
+        )
+        return user_dense_tok + residual.unsqueeze(1)
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1951,6 +2033,7 @@ class PCVRHyFormer(nn.Module):
         if self.has_user_dense:
             user_dense_feats = self._transform_user_dense_feats(inputs.user_dense_feats)
             user_dense_tok = F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)  # (B, 1, D)
+            user_dense_tok = self._add_user_sparse_dense_pair_residual(inputs, user_dense_tok)
         user_ns, item_ns, user_dense_tok = self._add_missing_indicator_tokens(
             inputs, user_ns, item_ns, user_dense_tok)
 
@@ -2007,6 +2090,7 @@ class PCVRHyFormer(nn.Module):
         if self.has_user_dense:
             user_dense_feats = self._transform_user_dense_feats(inputs.user_dense_feats)
             user_dense_tok = F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)
+            user_dense_tok = self._add_user_sparse_dense_pair_residual(inputs, user_dense_tok)
         user_ns, item_ns, user_dense_tok = self._add_missing_indicator_tokens(
             inputs, user_ns, item_ns, user_dense_tok)
 

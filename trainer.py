@@ -60,7 +60,6 @@ class PCVRHyFormerRankingTrainer:
         schema_path: Optional[str] = None,
         ns_groups_path: Optional[str] = None,
         eval_every_n_steps: int = 0,
-        infer_checkpoint_ensemble: int = 1,
         train_config: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.model: nn.Module = model
@@ -112,7 +111,6 @@ class PCVRHyFormerRankingTrainer:
         self.sparse_weight_decay: float = sparse_weight_decay
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
-        self.infer_checkpoint_ensemble: int = infer_checkpoint_ensemble
         self.train_config: Optional[Dict[str, Any]] = train_config
         self._dense_base_lrs = [group['lr'] for group in self.dense_optimizer.param_groups]
         self._dense_lr_step = 0
@@ -297,18 +295,6 @@ class PCVRHyFormerRankingTrainer:
             })
             return
 
-        previous_best_tmp = None
-        previous_best_path = self.early_stopping.checkpoint_path
-        if (
-            self.infer_checkpoint_ensemble > 1
-            and old_best is not None
-            and previous_best_path
-            and os.path.exists(previous_best_path)
-        ):
-            previous_best_tmp = os.path.join(
-                self.save_dir, "_ensemble_previous_best_model.pt")
-            shutil.copy2(previous_best_path, previous_best_tmp)
-
         # Point EarlyStopping at the canonical best-model location for this
         # step. Only done on the likely-new-best branch so that a skipped
         # save never leaks the unused path into EarlyStopping state.
@@ -336,13 +322,6 @@ class PCVRHyFormerRankingTrainer:
         ):
             self._save_step_checkpoint(
                 total_step, is_best=True, skip_model_file=True)
-            if previous_best_tmp and os.path.exists(previous_best_tmp):
-                ensemble_path = os.path.join(best_dir, "ensemble_model_1.pt")
-                shutil.copy2(previous_best_tmp, ensemble_path)
-                logging.info(f"Saved ensemble checkpoint snapshot to {ensemble_path}")
-
-        if previous_best_tmp and os.path.exists(previous_best_tmp):
-            os.remove(previous_best_tmp)
 
     def train(self) -> None:
         """Main training loop: iterates over epochs, performs step-level and

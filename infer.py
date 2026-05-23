@@ -29,6 +29,8 @@ from torch.utils.data import DataLoader
 from dataset import FeatureSchema, PCVRParquetDataset, NUM_TIME_BUCKETS
 from model import PCVRHyFormer, ModelInput
 
+USER_SPARSE_DENSE_PAIR_FIDS = [62, 63, 64, 65, 66]
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -72,6 +74,7 @@ _FALLBACK_MODEL_CFG = {
     'use_global_day_bucket': False,
     'use_global_seq_len_features': False,
     'use_dense_group_projector': False,
+    'use_user_sparse_dense_pair_residual': False,
     'use_user_dense_wide_logit': False,
     'use_dense_stat_log1p': False,
     'use_missing_indicators': False,
@@ -103,6 +106,25 @@ def build_feature_specs(
     for fid, offset, length in schema.entries:
         vs = max(per_position_vocab_sizes[offset:offset + length])
         specs.append((vs, offset, length))
+    return specs
+
+
+def build_user_sparse_dense_pair_specs(
+    user_int_schema: FeatureSchema,
+    user_dense_schema: FeatureSchema,
+    user_int_vocab_sizes: List[int],
+) -> List[Tuple[int, int, int, int, int]]:
+    specs: List[Tuple[int, int, int, int, int]] = []
+    for fid in USER_SPARSE_DENSE_PAIR_FIDS:
+        int_offset, int_length = user_int_schema.get_offset_length(fid)
+        dense_offset, dense_length = user_dense_schema.get_offset_length(fid)
+        if int_length != dense_length:
+            raise ValueError(
+                f"Paired user fid {fid} has mismatched lengths: "
+                f"user_int={int_length}, user_dense={dense_length}"
+            )
+        vocab_size = max(user_int_vocab_sizes[int_offset:int_offset + int_length])
+        specs.append((fid, vocab_size, int_offset, dense_offset, int_length))
     return specs
 
 
@@ -239,6 +261,11 @@ def build_model(
         user_dense_dim=dataset.user_dense_schema.total_dim,
         item_dense_dim=dataset.item_dense_schema.total_dim,
         user_dense_feature_specs=list(dataset.user_dense_schema.entries),
+        user_sparse_dense_pair_specs=build_user_sparse_dense_pair_specs(
+            dataset.user_int_schema,
+            dataset.user_dense_schema,
+            dataset.user_int_vocab_sizes,
+        ) if model_cfg.get('use_user_sparse_dense_pair_residual', False) else None,
         seq_vocab_sizes=dataset.seq_domain_vocab_sizes,
         user_ns_groups=user_ns_groups,
         item_ns_groups=item_ns_groups,
@@ -268,27 +295,21 @@ def load_model_state_strict(
         raise e
 
 
-def get_ckpt_paths(model_dir: str, max_checkpoints: int) -> List[str]:
-    paths: List[str] = []
+def get_ckpt_path(model_dir: str) -> str:
     primary = os.path.join(model_dir, "model.pt")
     if os.path.exists(primary):
-        paths.append(primary)
-    else:
-        for item in sorted(os.listdir(model_dir)):
-            if item.endswith(".pt") and not item.startswith("ensemble_model_"):
-                paths.append(os.path.join(model_dir, item))
-                break
-
-    for idx in range(1, max_checkpoints):
-        path = os.path.join(model_dir, f"ensemble_model_{idx}.pt")
-        if os.path.exists(path):
-            paths.append(path)
-
-    if max_checkpoints > 1 and len(paths) < max_checkpoints:
-        logging.warning(
-            f"infer_checkpoint_ensemble={max_checkpoints}, "
-            f"but only found {len(paths)} checkpoint snapshot(s)")
-    return paths
+        return primary
+    for item in sorted(os.listdir(model_dir)):
+        if item.endswith(".pt"):
+            return os.path.join(model_dir, item)
+    raise FileNotFoundError(
+        f"No *.pt file found under MODEL_OUTPUT_PATH={model_dir!r}. "
+        f"The directory contains: {os.listdir(model_dir) if model_dir and os.path.isdir(model_dir) else 'N/A'}. "
+        "This typically means the training job wrote only the sidecar "
+        "files (schema.json / train_config.json) for this step but did "
+        "not persist model.pt — a symptom of a race between "
+        "_remove_old_best_dirs and EarlyStopping.save_checkpoint."
+    )
 
 
 def _batch_to_model_input(
@@ -389,17 +410,7 @@ def main() -> None:
             ns_groups_json = local_candidate
 
     # ---- Strictly load weights ----
-    ensemble_size = int(train_config.get('infer_checkpoint_ensemble', 1))
-    ckpt_paths = get_ckpt_paths(model_dir, max(1, ensemble_size))
-    if not ckpt_paths:
-        raise FileNotFoundError(
-            f"No *.pt file found under MODEL_OUTPUT_PATH={model_dir!r}. "
-            f"The directory contains: {os.listdir(model_dir) if model_dir and os.path.isdir(model_dir) else 'N/A'}. "
-            "This typically means the training job wrote only the sidecar "
-            "files (schema.json / train_config.json) for this step but did "
-            "not persist model.pt — a symptom of a race between "
-            "_remove_old_best_dirs and EarlyStopping.save_checkpoint."
-        )
+    ckpt_path = get_ckpt_path(model_dir)
 
     test_loader = DataLoader(
         test_dataset,
@@ -409,48 +420,33 @@ def main() -> None:
         pin_memory=torch.cuda.is_available(),
     )
 
-    prob_sums_by_user: Dict[Any, float] = {}
     all_user_ids = []
-    logging.info(f"Starting inference with {len(ckpt_paths)} checkpoint snapshot(s)")
+    all_probs = []
+    model = build_model(
+        test_dataset,
+        model_cfg=model_cfg,
+        ns_groups_json=ns_groups_json,
+        device=device,
+    )
+    logging.info(f"Loading checkpoint from {ckpt_path}")
+    load_model_state_strict(model, ckpt_path, device)
+    model.eval()
+    logging.info("Starting inference...")
 
-    for model_idx, ckpt_path in enumerate(ckpt_paths, start=1):
-        model = build_model(
-            test_dataset,
-            model_cfg=model_cfg,
-            ns_groups_json=ns_groups_json,
-            device=device,
-        )
-        logging.info(f"Loading checkpoint {model_idx}/{len(ckpt_paths)} from {ckpt_path}")
-        load_model_state_strict(model, ckpt_path, device)
-        model.eval()
+    with torch.no_grad():
+        for batch_idx, batch in enumerate(test_loader):
+            model_input = _batch_to_model_input(batch, device)
+            user_ids = batch.get('user_id', [])
 
-        with torch.no_grad():
-            for batch_idx, batch in enumerate(test_loader):
-                model_input = _batch_to_model_input(batch, device)
-                user_ids = batch.get('user_id', [])
+            logits, _ = model.predict(model_input)
+            logits = logits.squeeze(-1)
+            probs = torch.sigmoid(logits).cpu().numpy()
+            all_user_ids.extend(user_ids)
+            all_probs.extend(probs.tolist())
 
-                logits, _ = model.predict(model_input)
-                logits = logits.squeeze(-1)
-                probs = torch.sigmoid(logits).cpu().numpy()
-                for user_id, prob in zip(user_ids, probs.tolist()):
-                    if model_idx == 1:
-                        all_user_ids.append(user_id)
-                        prob_sums_by_user[user_id] = float(prob)
-                    else:
-                        if user_id not in prob_sums_by_user:
-                            raise RuntimeError(
-                                f"Checkpoint ensemble user_id mismatch: {user_id}")
-                        prob_sums_by_user[user_id] += float(prob)
+            if (batch_idx + 1) % 100 == 0:
+                logging.info(f"Processed {(batch_idx + 1) * batch_size} samples")
 
-                if (batch_idx + 1) % 100 == 0:
-                    logging.info(
-                        f"  Pass {model_idx}: processed {(batch_idx + 1) * batch_size} samples")
-
-        del model
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-    all_probs = [prob_sums_by_user[user_id] / len(ckpt_paths) for user_id in all_user_ids]
     logging.info(f"Inference complete: {len(all_probs)} predictions")
 
     predictions = {
