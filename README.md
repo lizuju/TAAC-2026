@@ -14,6 +14,10 @@
 | 推理后 public AUC | `0.830964` |
 | 推理时间 | `403.25s` |
 
+第 30 轮官方平台分数截图：
+
+![第 30 轮最高分截图](docs/assets/round30-score.png)
+
 相对第一轮 best baseline `0.812437`，public AUC 提升 `+0.018527`。
 
 实验取舍以官方 public AUC 为准。训练后 AUC 和本地 validation AUC 只作为辅助参考；多轮实验表明，本地分数升高并不一定能迁移到 public leaderboard。
@@ -83,6 +87,44 @@ python3 seq_truncation_ablation_cdf.py --max_batches 50
 | `utils.py` | 通用工具函数 |
 | `ns_groups.json` | GroupNSTokenizer 的实验分组配置；最终配置不启用 |
 | `seq_truncation_ablation_cdf.py` | 第 18 轮新增的序列截断长度分析工具 |
+
+## 最高分模型架构图
+
+```mermaid
+flowchart TB
+    A["TencentGR Parquet<br/>user_id / item_id / label / timestamp<br/>user_int / user_dense / item_int / seq_a-d"] --> B["PCVRParquetDataset<br/>schema 对齐、padding、序列截断<br/>seq_a/b=256, seq_c/d=512"]
+
+    B --> U0["User Int Sparse<br/>46 fids"]
+    U0 --> U1["RankMixerNSTokenizer<br/>user_ns_tokens=5"]
+
+    B --> I0["Item Int Sparse<br/>14 fids"]
+    I0 --> I1["RankMixerNSTokenizer<br/>item_ns_tokens=2"]
+
+    B --> D0["User Dense<br/>61, 87, 62-66, 89-91"]
+    D0 --> D1["DenseGroupProjector<br/>分组 projector + gate fusion<br/>输出 1 个 user_dense token"]
+
+    B --> S0["Behavior Sequences<br/>seq_a / seq_b / seq_c / seq_d<br/>time buckets"]
+    S0 --> S1["Per-domain Transformer Encoders"]
+    S1 --> Q0["MultiSeqQueryGenerator<br/>num_queries=2 per domain"]
+
+    B --> T0["Global Timestamp"]
+    T0 --> T1["sin/cos day phase<br/>sin/cos week phase"]
+    T1 --> T2["Global Time Projection"]
+
+    U1 --> H["MultiSeqHyFormerBlock x2<br/>RankMixer full interaction<br/>d_model=64, heads=4"]
+    I1 --> H
+    D1 --> H
+    Q0 --> H
+
+    H --> R0["Final Representation"]
+    T2 --> R0
+    R0 --> C0["MLP Classifier"]
+    C0 --> O0["Logit -> Sigmoid Prediction"]
+
+    O0 --> L0["Training Loss<br/>Focal Loss alpha=0.25, gamma=0.25"]
+    O0 --> E0["Checkpoint Selection<br/>eval_every_n_steps=2000"]
+    E0 --> P0["Official infer.py<br/>single model.pt, no ensemble<br/>public AUC 0.830964"]
+```
 
 ## 模型方案
 
@@ -304,9 +346,9 @@ seq_a:256,seq_b:256,seq_c:512,seq_d:512
 | 分支 | 说明 |
 | --- | --- |
 | `main` | 开源和最终报告分支。README 面向复现和技术报告，`run.sh` 保持第 30 轮最高已验证配置。 |
-| `experiment/best-training` | 逐轮实验分支，保留更多后期实验代码、失败方向记录和回滚过程。适合查看完整实验轨迹。 |
+| `experiment/best-training` | [lizuju](https://github.com/lizuju) 的测试分支，保留更多后期实验代码、失败方向记录和回滚过程。适合查看完整实验轨迹。 |
 | `original` | 历史保留分支，用于保留早期项目说明或对照快照。 |
-| `origin/dev` | 远端探索分支，包含更激进或未进入最终方案的尝试，不作为最终复现入口。 |
+| `origin/dev` | [zhudachang234](https://github.com/zhudachang234) 的测试分支，包含更激进或未进入最终方案的尝试，不作为最终复现入口。 |
 
 如果只想复现最终方案，请使用 `main` 的 `run.sh`。如果想看每轮为什么改、为什么回滚，可以看 `experiment/best-training` 和 `docs/第一轮以来提交实验记录.md`。
 
